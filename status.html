@@ -72,6 +72,7 @@ a.proj:hover { border-bottom-color: var(--ink); }
 #tip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
   padding: 6px 9px; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,.18); display: none; z-index: 10; }
 tr.click { cursor: pointer; }
+tr.in-batch td:nth-child(3) { padding-left: 22px; }
 tr.click:hover td, tr.click:focus-visible td { background: var(--code); }
 tr.click:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tile .pic:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -358,17 +359,52 @@ async function refresh() {
     ${sq.map((j, i) => `<tr><td class="num">${i + 1}</td><td class="proj">${esc(j.project)}</td><td>${esc(j.name)} <span class="tag">still</span>${seenTags(j)}</td>
       <td>${programTool(j)}</td><td class="num hide-sm">${t(j.submitted)}</td></tr>`).join("")}</table>` : "";
 
-  const recent = s.finished.length ? `<table><tr><th>Finished</th><th>Project</th><th>Job</th><th>Tool(s)</th><th>Took</th><th>Result</th><th class="hide-sm">Output</th></tr>
-    ${s.finished.slice(0, 10).map(j => `<tr class="click" data-job="${esc(j.id)}" tabindex="0" title="Show what is at the outputs it declared"><td class="num">${day(j.finished)}</td><td class="proj">${esc(j.project)}</td><td>${esc(j.name)}${j.kind === "light" || j.kind === "still" ? ` <span class="tag">${j.kind}</span>` : ""}${why(j)}</td>
+  showRecent(s.finished);
+}
+
+// the Recent table: its last RECENT_ROWS rows. A run of cancelled jobs of one project (a session cancelling a batch) is
+// one row that opens on click, so a batch of cancellations doesn't push the jobs that ran out of the table.
+const RECENT_ROWS = 10;
+const openBatches = new Set();  // the batches opened, by their newest job's id
+function recentRows(finished) {
+  const rows = [];
+  for (let i = 0; i < finished.length && rows.length < RECENT_ROWS;) {
+    let k = i + 1;
+    if (finished[i].status === "cancelled")
+      while (k < finished.length && finished[k].status === "cancelled" && finished[k].project === finished[i].project) k++;
+    rows.push(finished.slice(i, k));
+    i = k;
+  }
+  return rows;
+}
+const recentJob = (j, inBatch) => `<tr class="click${inBatch ? " in-batch" : ""}" data-job="${esc(j.id)}" tabindex="0" title="Show what is at the outputs it declared"><td class="num">${day(j.finished)}</td><td class="proj">${esc(j.project)}</td><td>${esc(j.name)}${j.kind === "light" || j.kind === "still" ? ` <span class="tag">${j.kind}</span>` : ""}${why(j)}</td>
     <td>${programTool(j)}</td><td class="num">${took(j) == null ? "-" : dur(took(j))}</td>
     <td><span class="tag ${esc(j.status)}">${esc(j.status)}${j.exit != null && j.status === "failed" ? " " + j.exit : ""}</span>${seenTags(j)}</td>
-    <td class="out hide-sm">${outputText(j)}</td></tr>`).join("")}</table>`
+    <td class="out hide-sm">${outputText(j)}</td></tr>`;
+function recentBatch(b) {
+  const open = openBatches.has(b[0].id), ran = b.filter(j => j.started).length;
+  return `<tr class="click" data-batch="${esc(b[0].id)}" tabindex="0" aria-expanded="${open}" title="${open ? "Hide" : "Show"} these ${b.length} jobs">
+    <td class="num">${day(b[0].finished)}</td><td class="proj">${esc(b[0].project)}</td><td>${open ? "▾" : "▸"} ${b.length} jobs cancelled
+    <div class="why">${ran ? `${ran} of them had started` : "all while queued"}${b[b.length - 1].finished < b[0].finished - 60 ? `, since ${day(b[b.length - 1].finished)}` : ""}</div></td>
+    <td></td><td class="num">-</td><td><span class="tag cancelled">cancelled</span></td><td class="out hide-sm"></td></tr>${open ? b.map(j => recentJob(j, true)).join("") : ""}`;
+}
+function showRecent(finished) {
+  showRecent.finished = finished;
+  const recent = finished.length ? `<table><tr><th>Finished</th><th>Project</th><th>Job</th><th>Tool(s)</th><th>Took</th><th>Result</th><th class="hide-sm">Output</th></tr>
+    ${recentRows(finished).map(b => b.length > 1 ? recentBatch(b) : recentJob(b[0])).join("")}</table>`
     : `<div class="empty">No finished jobs yet.</div>`;
-  if (recent !== refresh.recent) {  // rebuilding every 3 s would drop keyboard focus and swallow clicks
-    const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#recent tr[data-job]");
-    $("recent").innerHTML = refresh.recent = recent;
-    if (focused) { const row = $("recent").querySelector(`tr[data-job="${CSS.escape(focused.dataset.job)}"]`); if (row) row.focus(); }
+  if (recent !== showRecent.html) {  // rebuilding every 3 s would drop keyboard focus and swallow clicks
+    const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest("#recent tr[data-job], #recent tr[data-batch]");
+    $("recent").innerHTML = showRecent.html = recent;
+    const key = focused && (focused.dataset.job ? `tr[data-job="${CSS.escape(focused.dataset.job)}"]` : `tr[data-batch="${CSS.escape(focused.dataset.batch)}"]`);
+    const row = key && $("recent").querySelector(key);
+    if (row) row.focus();
   }
+}
+function toggleBatch(row) {
+  const id = row.dataset.batch;
+  if (!openBatches.delete(id)) openBatches.add(id);
+  showRecent(showRecent.finished);
 }
 
 
@@ -564,9 +600,10 @@ function closeLightbox() {
   if (tile) tile.focus();
 }
 
-$("recent").addEventListener("click", e => { const row = e.target.closest("tr[data-job]"); if (row) openSheet(row.dataset.job, row.dataset.job); });
-$("recent").addEventListener("keydown", e => { const row = e.target.closest("tr[data-job]");
-  if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSheet(row.dataset.job, row.dataset.job); } });
+$("recent").addEventListener("click", e => { const row = e.target.closest("tr[data-job], tr[data-batch]");
+  if (row) row.dataset.batch ? toggleBatch(row) : openSheet(row.dataset.job, row.dataset.job); });
+$("recent").addEventListener("keydown", e => { const row = e.target.closest("tr[data-job], tr[data-batch]");
+  if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); row.dataset.batch ? toggleBatch(row) : openSheet(row.dataset.job, row.dataset.job); } });
 $("sheet-close").addEventListener("click", closeSheet);
 document.querySelector(".sheet-back").addEventListener("click", closeSheet);
 document.addEventListener("click", e => {

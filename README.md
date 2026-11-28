@@ -301,7 +301,10 @@ http://localhost:8642 shows the cores each project uses (in total and per
 project), the GPU utilization, the running job, light work and stills, the queues with expected start and end times, heavy
 work outside rq, and recent jobs with how long they ran (without the time they were paused or waiting in the
 queue; "-" when the job's owner was gone and nobody saw it end) and how many outputs they declared ("2 outputs",
-"none" for `--no-output`, nothing for jobs queued before rq had `--output`). It listens on 127.0.0.1 only and shows no job
+"none" for `--no-output`, nothing for jobs queued before rq had `--output`). Recent shows the last 10 rows; jobs of
+one project cancelled one after another (a session cancelling a batch) are one row there, "11 jobs cancelled", that
+opens on click, so a batch of cancellations doesn't push the jobs that ran out of view (`rq status` lists the last 8
+rows the same way). It listens on 127.0.0.1 only and shows no job
 output and no command lines, only the program a job runs: rq works that out itself, so the page never gets a job's
 command line or folder.
 

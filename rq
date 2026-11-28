@@ -983,8 +983,8 @@ def snapshot():
         t = t + exp if (t and exp) else None
         job["eta"] = t
         known = known + (exp or 0) if known else None
-    finished = sorted([j for j in jobs if j["status"] in TERMINAL], key=lambda j: j.get("finished") or 0,
-                      reverse=True)[:25]
+    finished = [j for b in recent_rows(sorted([j for j in jobs if j["status"] in TERMINAL],
+                                              key=lambda j: j.get("finished") or 0, reverse=True), 25) for j in b]
     for job in finished:
         job["took"] = took(job)
     news = see_jobs(([current] if current else []) + queued + light + light_queued + still + still_queued, finished,
@@ -1058,6 +1058,22 @@ def see_jobs(live, finished, jobs, d, now):
         job.setdefault("session_ended", None)
     return [{k: job.get(k) for k in ("id", "project", "name", "kind", "status", "exit", "finished", "reason",
                                      "session_ended")} for job in news]
+
+
+def recent_rows(finished, n):
+    """The first n rows of the recent list (finished jobs, newest first): a row is one job, or a run of cancelled
+    jobs of one project (a session cancelling a batch), so a batch of cancellations doesn't push out the jobs that ran.
+    The page's Recent table and rq status show them so."""
+    rows, i = [], 0
+    while i < len(finished) and len(rows) < n:
+        k = i + 1
+        if finished[i]["status"] == "cancelled":
+            while k < len(finished) and finished[k]["status"] == "cancelled" and \
+                    finished[k].get("project") == finished[i].get("project"):
+                k += 1
+        rows.append(finished[i:k])
+        i = k
+    return rows
 
 
 def queue_order(queued):
@@ -3877,7 +3893,13 @@ def cmd_status(args):
         print("\noutside the queue: %s" % describe([w]))
     if snap["finished"]:
         print("\nrecent:")
-        for j in snap["finished"][:8]:
+        for b in recent_rows(snap["finished"], 8):
+            j = b[0]
+            if len(b) > 1:
+                ran = sum(1 for x in b if x.get("started"))
+                print("  %s  %-9s %s: %d jobs (%s)" % (fmt_time(j.get("finished")), j["status"], j["project"], len(b),
+                                                     "%d of them had started" % ran if ran else "all while queued"))
+                continue
             took = fmt_duration(j["took"]) if j.get("took") is not None else "-"  # running time, without pauses
             print("  %s  %-9s %s/%s  %s%s%s" % (fmt_time(j.get("finished")), j["status"], j["project"], j["name"], took,
                                              "  (%s)" % j["reason"] if j.get("reason") else "", seen(j)))
