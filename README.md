@@ -360,7 +360,13 @@ Click a job under "Recent" (or open `http://localhost:8642/#job=ID`) to see what
 
 - `state/` (not in git) holds one JSON file per job (with its declared outputs: their kind, absolute path and the
   path as given), the logs, the current turns, the dispatcher's heartbeat, an owner lock per job
-  (`state/owners/`) and a file per watcher (`state/watch/`).
+  (`state/owners/`) and a file per watcher (`state/watch/`). The records of jobs that ended more than 7 days ago
+  move into `state/jobs/old/` (the dispatcher moves them, a few thousand a minute): it reads every record in
+  `state/jobs/` each tick, and the page each time it asks, so they mustn't pile up there (39,000 records cost it half
+  a core). Looking a job up by its id (`rq log`, `rq wait`, the page's sheet) finds it in either; expected times
+  without `--estimate` use the runs of the last 7 days. A record that hasn't changed (its inode in the folder
+  listing: every change renames a new file over it) isn't read again, and open status pages share one view of the
+  queue made at most 1.5 s before.
 - The dispatcher checks every 2 s. When nothing is granted, it gives the turn to the first job in the queue (the
   oldest, unless one was moved first), once no heavy work at normal priority has been busy or paused outside the
   queue for 2 minutes (or since the dispatcher started).

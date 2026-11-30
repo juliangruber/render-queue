@@ -94,6 +94,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOME = os.path.dirname(os.path.realpath(__file__))
 STATE = os.environ.get("RQ_STATE", os.path.join(HOME, "state"))
 JOBS = os.path.join(STATE, "jobs")
+OLD = os.path.join(JOBS, "old")  # the records of jobs that ended more than OLD_DAYS ago (see move_old)
+OLD_DAYS = 7
 LOGS = os.path.join(STATE, "logs")
 FLAGS = os.path.join(STATE, "flags")
 OWNERS = os.path.join(STATE, "owners")  # per job: ID.lock, flocked by whoever owns the job (from submission on)
@@ -139,7 +141,7 @@ TEST_DISPATCH_DELAY = float(os.environ.get("RQ_TEST_DISPATCH_DELAY") or 0)  # te
 # ---------- files ----------
 
 def setup():
-    for d in (JOBS, LOGS, FLAGS, OWNERS, WATCH):
+    for d in (JOBS, OLD, LOGS, FLAGS, OWNERS, WATCH):
         os.makedirs(d, exist_ok=True)
 
 
@@ -170,7 +172,25 @@ def job_path(job_id):
 
 
 def load_job(job_id):
-    return read_json(job_path(job_id))
+    return read_json(job_path(job_id)) or read_json(os.path.join(OLD, job_id + ".json"))
+
+
+def move_old(limit=5000):
+    """Moves the records of jobs that ended more than OLD_DAYS ago into OLD (at most limit at a time), so the
+    dispatcher, which reads all records in JOBS every tick, doesn't slow down as they pile up (39,000 records cost
+    it half a core). Everything that looks a job up by its id (rq log, rq wait, the page's sheet) finds it there too;
+    expected times use the runs of the last OLD_DAYS."""
+    cutoff, moved = time.time() - OLD_DAYS * 86400, 0
+    for job in all_jobs():
+        if moved >= limit:
+            break
+        if job["status"] in TERMINAL and (job.get("finished") or job.get("submitted") or time.time()) < cutoff:
+            try:
+                os.replace(job_path(job["id"]), os.path.join(OLD, job["id"] + ".json"))
+                moved += 1
+            except OSError:
+                pass
+    return moved
 
 
 def save_job(job):
@@ -216,23 +236,21 @@ def update_job(job_id, only_if=None, **changes):
         return job
 
 
-_jobs_cache = {}  # record file name -> ((mtime_ns, size, inode), the record as read)
+_jobs_cache = {}  # record file name -> (inode, the record as read)
 
 
 def all_jobs():
     """Every job record, each call its own copies. A record is only ever replaced whole (write_json renames a new
-    file over it), so one whose mtime, size and inode haven't changed since the last call is not parsed again."""
+    file over it), and each such file has a new inode (APFS doesn't reuse them), so one whose inode in the directory
+    listing hasn't changed since the last call is not read again: no stat per record (the dispatcher calls this every
+    tick and the page every few seconds, with tens of thousands of records)."""
     global _jobs_cache
     seen, jobs = {}, []
     with os.scandir(JOBS) as entries:
         for entry in entries:
             if not entry.name.endswith(".json"):
                 continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            key = (st.st_mtime_ns, st.st_size, st.st_ino)
+            key = entry.inode()
             hit = _jobs_cache.get(entry.name)
             job = hit[1] if hit and hit[0] == key else read_json(entry.path)
             if job:
@@ -2360,6 +2378,10 @@ def cmd_daemon(args):
                 tidy_watchers()
             except Exception as e:
                 print("rq: tidying watch files: %r" % e, flush=True)
+            try:
+                move_old()
+            except Exception as e:
+                print("rq: moving old records: %r" % e, flush=True)
         try:
             util, gpu_cores = gpu_sample()
             if util is not None:
@@ -3619,6 +3641,12 @@ def find_job(prefix):
         if job and job.get("id") == prefix:
             return job
     jobs = [j for j in all_jobs() if prefix in j["id"]]
+    if not jobs:  # (an old job's record)
+        try:
+            names = [n[:-5] for n in os.listdir(OLD) if n.endswith(".json") and prefix in n[:-5]]
+        except OSError:
+            names = []
+        jobs = [j for j in (load_job(n) for n in names) if j]
     if len(jobs) != 1:
         sys.exit("rq: %s matches %d jobs" % (prefix, len(jobs)))
     return jobs[0]
@@ -3914,6 +3942,18 @@ def cmd_status(args):
 
 # ---------- status page ----------
 
+_snap_lock, _snap = threading.Lock(), {"at": 0.0, "snap": None}
+
+
+def shared_snapshot(max_age=1.5):
+    """snapshot() for the page: open tabs (each asks every 3 s) share one made in the last max_age seconds, so
+    more tabs don't mean more work for the dispatcher."""
+    with _snap_lock:
+        if _snap["snap"] is None or not 0 <= time.time() - _snap["at"] < max_age:
+            _snap["snap"], _snap["at"] = snapshot(), time.time()
+        return _snap["snap"]
+
+
 def page_version(name):
     """The page file's change time: an open tab reloads itself when it differs from the one it loaded with."""
     try:
@@ -4021,7 +4061,7 @@ class Page(BaseHTTPRequestHandler):
             return self.send(json.dumps({"now": time.time(), "jobs": feed_jobs(), "page": page_version("feed.html")}),
                              "application/json")
         if path == "/api/status":
-            return self.send(json.dumps(dict(snapshot(), page=page_version("status.html"))), "application/json")
+            return self.send(json.dumps(dict(shared_snapshot(), page=page_version("status.html"))), "application/json")
         m = re.match(r"^/api/job/([A-Za-z0-9_.-]+)$", path)
         if m:
             job = load_job(m.group(1))
