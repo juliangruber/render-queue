@@ -197,6 +197,10 @@ const day = ts => {
   const d = new Date(ts * 1000), now = new Date();
   return d.toDateString() === now.toDateString() ? t(ts) : d.toLocaleDateString([], {weekday: "short"}) + " " + t(ts);
 };
+// a queued job's start or end: behind a job without an estimate, the known estimates added up (at the least)
+const eta = (ts, known) => ts ? `<td class="num">~${day(ts)}</td>`
+  : known ? `<td class="num" title="At the least: a job before it has no estimate">~${day(known)} + ?</td>`
+  : `<td class="num">~?</td>`;
 const dur = s => {
   if (s == null) return "?";
   s = Math.round(s);
@@ -344,7 +348,7 @@ async function refresh() {
   $("queue").innerHTML = s.queued.length ? `<table><tr><th>#</th><th>Project</th><th>Job</th><th>Tool(s)</th><th class="hide-sm">Queued</th>
     <th>Expected</th><th>Start</th><th>Done</th></tr>${s.queued.map((j, i) => `<tr><td class="num">${i + 1}</td>
     <td class="proj">${esc(j.project)}</td><td>${esc(j.name)}${exTag(j)}${j.promoted ? ` <span class="tag paused" title="It ran longer than 5 min as ${j.was === "still" ? "a still" : "light work"} while other work was waiting, so it was paused and moved into the queue">paused · was ${j.was === "still" ? "a still" : "light"}</span>` : ""}${seenTags(j)}</td><td>${programTool(j)}</td><td class="num hide-sm">${t(j.submitted)}</td>
-    <td class="num">${dur(j.expected)}</td><td class="num">~${day(j.eta_start)}</td><td class="num">~${day(j.eta)}</td></tr>`).join("")}</table>`
+    <td class="num">${dur(j.expected)}</td>${eta(j.eta_start, j.eta_start_known)}${eta(j.eta, j.eta_known)}</tr>`).join("")}</table>`
     : `<div class="empty">Nothing waiting.</div>`;
   // the second queue: light jobs wait for the one light slot, independent of the main queue
   const lq = s.light_queued || [];

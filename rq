@@ -723,6 +723,11 @@ def fmt_time(ts):
     return time.strftime("%H:%M", time.localtime(ts)) if ts else "?"
 
 
+def fmt_eta(ts, known=None):
+    """~10:23; behind a job without an estimate ~10:23 + ? (the known estimates added up: at the least); else ~?."""
+    return "~" + fmt_time(ts) if ts else "~%s + ?" % fmt_time(known) if known else "~?"
+
+
 def dashed(name):
     """A name as Claude Code puts it in scratchpad and transcript folder names: anything but letters and digits a dash."""
     return re.sub(r"[^A-Za-z0-9]", "-", name)
@@ -998,9 +1003,11 @@ def snapshot():
             job["eta_start"] = job["eta"] = None
             continue
         job["eta_start"] = t
+        job["eta_start_known"] = known  # behind a job without an estimate: at the least this
         t = t + exp if (t and exp) else None
         job["eta"] = t
         known = known + (exp or 0) if known else None
+        job["eta_known"] = known if exp else None
     finished = [j for b in recent_rows(sorted([j for j in jobs if j["status"] in TERMINAL],
                                               key=lambda j: j.get("finished") or 0, reverse=True), 25) for j in b]
     for job in finished:
@@ -3502,7 +3509,8 @@ class Supervisor:
                     self.send(pgid, signal.SIGCONT)
         if moved:
             say("ran longer than %s as %s while other work is waiting: paused and moved into the queue, "
-                "continuing when it's its turn" % (fmt_duration(LIGHT_CAP), side_words(job)))
+                "continuing when it's its turn. It has no estimate, so the queue's times behind it are a lower bound: "
+                "rq estimate %s 15m says how long its rest takes" % (fmt_duration(LIGHT_CAP), side_words(job), self.id))
 
     def continue_turn(self, pgid):
         """Its turn, paused in the queue: running again, its stop closed, SIGCONT. One that rq pause paused as
@@ -3914,9 +3922,9 @@ def cmd_status(args):
     if snap["queued"]:
         print("\nqueued:")
         for i, j in enumerate(snap["queued"], 1):
-            print("  %d. %s  %s/%s  expected %s, start ~%s, done ~%s%s" % (
-                i, j["id"], j["project"], j["name"], fmt_duration(j["expected"]), fmt_time(j["eta_start"]),
-                fmt_time(j["eta"]), seen(j)))
+            print("  %d. %s  %s/%s  expected %s, start %s, done %s%s" % (
+                i, j["id"], j["project"], j["name"], fmt_duration(j["expected"]),
+                fmt_eta(j["eta_start"], j.get("eta_start_known")), fmt_eta(j["eta"], j.get("eta_known")), seen(j)))
     for w in d.get("warnings", []):
         print("\noutside the queue: %s" % describe([w]))
     if snap["finished"]:

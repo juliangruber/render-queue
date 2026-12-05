@@ -191,8 +191,9 @@ prompt, it tells the session which of its jobs no task watches and which results
     unwatched, 69 while an older dispatcher runs; 70 if the job's supervisor could not start. `--detach` exits 0
     once the job is submitted.
 - `--estimate` (e.g. `45m`, `2h30m`) feeds the status page's times; `rq estimate ID 90m` sets it later. Without it,
-  the median of earlier successful runs with the same project and name is used. A job with neither shows unknown
-  times, and so does every job after it.
+  the median of earlier successful runs with the same project and name is used. A job with neither (such as a
+  light job the cap moved into the queue) shows an unknown duration, and the jobs after it show their times as a
+  lower bound, `~06:04 + ?`: the known estimates added up.
 - `--project` defaults to the project folder you are in (also the real folder of a project folder that is a
   symlink in the projects folder). It is one folder name in the projects folder.
 - Stopping the `rq run` process (or the background task running it) only stops watching: the job carries on,
