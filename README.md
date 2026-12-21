@@ -78,6 +78,7 @@ From then on you tell the queue session what to change, and it runs:
 | a queued job mustn't start yet (e.g. into a full disk; a session can also submit with `rq run --free 25G ...`) | `rq hold ID --free 30G` (it keeps its place and starts once 30 GB are free; the jobs behind it go first), or `rq hold ID` until `rq hold ID --off` |
 | stop a job | `rq cancel ID` |
 | hold a running job, keeping its turn | `rq pause ID`, later `rq resume ID` |
+| pause the main job and let the queue run meanwhile (the user's say) | `rq pause ID --yield`, later `rq resume ID` |
 | a running light job or still should wait its turn | `rq move ID queue` |
 | a session lost track of its job (after a restart or an account switch; the page says "unwatched" or "unseen") | tells it to run `rq wait ID`, not to resubmit |
 | a job whose session ended isn't wanted any more ("unwatched · session ended") | `rq cancel ID` |
@@ -281,6 +282,11 @@ rq log ID [-n 40] [-f]
 rq cancel ID
 rq pause ID / rq resume ID   (stop or continue the job's processes; it keeps its turn. rq resume of a light job or
                              still the cap moved into the queue continues it now, past the cap)
+rq pause ID --yield          (the job with the main turn stops where it is, keeping its memory, and gives its turn to
+                             the queue: the jobs behind it run, and the light and stills queues if it is exclusive.
+                             rq resume ID then has it take the turn back as soon as the main turn is free, ahead of
+                             the queue (an exclusive one first waits for the light jobs and stills running, and
+                             none starts meanwhile); the dispatcher continues it. Only on the user's say)
 rq move ID first             (when the user says go: this queued job runs next)
 rq move ID before OTHER      (this queued job goes right before another queued job in its queue; after OTHER
                              right after it; every other job keeps its place)

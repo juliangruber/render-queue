@@ -24,7 +24,9 @@ whose turn it is and serves the status page.
   rq mine [--unwatched] [--hook]   (this session's jobs no task of it watches, results that didn't reach it)
   rq status [--json]
   rq log ID [-n LINES] [-f]
-  rq cancel ID | rq pause ID | rq resume ID
+  rq cancel ID | rq pause ID [--yield] | rq resume ID
+                            (--yield: the main job gives its turn to the queue while paused; rq resume ID has it
+                            take the turn back as soon as the main turn is free, ahead of the queue)
                             (rq resume of a light job or still the cap moved into the queue, when the user
                             says let it run: it continues now, past the cap)
   rq move ID first          (when the user says go: put a queued job next in line)
@@ -315,7 +317,7 @@ def on_hold(job):
 
 def clear_flags(job_id):
     """A job that ended needs none of its flags."""
-    for kind in ("cancel", "paused", "keep", "hold"):
+    for kind in ("cancel", "paused", "keep", "hold", "yield", "takeback"):
         try:
             set_flag(job_id, kind, False)
         except OSError:
@@ -993,6 +995,9 @@ def snapshot():
         current["elapsed"] = now - started
         current["paused"] = has_flag(current["id"], "paused")
         current["eta"] = started + exp if exp else None
+        if current.get("stopped") and not current.get("resumed"):  # rq pause (--yield): its running time only
+            current["elapsed"] = run_time(current, now) or 0
+            current["eta"] = now + max(0, exp - current["elapsed"]) if exp else None
         t = max(current["eta"], now) if current["eta"] else None
         known = t or now
     for job in queued:
@@ -1008,6 +1013,11 @@ def snapshot():
         job["eta"] = t
         known = known + (exp or 0) if known else None
         job["eta_known"] = known if exp else None
+    yielded = yielded_jobs({j["id"]: j for j in jobs})  # rq pause --yield: stopped, the main turn given away
+    for job in yielded:
+        job["takeback"] = has_flag(job["id"], "takeback")
+        job["expected"] = expected_duration(job, history)
+        job["ran"] = run_time(job, now)
     finished = [j for b in recent_rows(sorted([j for j in jobs if j["status"] in TERMINAL],
                                               key=lambda j: j.get("finished") or 0, reverse=True), 25) for j in b]
     for job in finished:
@@ -1020,11 +1030,12 @@ def snapshot():
     exclusive = None
     if hold:
         exclusive = {"id": hold["id"], "project": hold["project"], "name": hold["name"],
-                     "running": hold["status"] != "queued", "estimate": hold.get("estimate"),
-                     "waits_for": [] if hold["status"] != "queued" else
+                     "running": hold["id"] == grant, "estimate": hold.get("estimate"),
+                     "waits_for": [] if hold["id"] == grant else
                      ["%s/%s" % (j["project"], j["name"]) for j in side_running({j["id"]: j for j in jobs})]}
     return {"now": now, "exclusive": exclusive, "keep": keep_rules(now), "dispatcher": d,
-            "watched": sorted(read_json(SESSIONS, {}) or {}), "running": public(current), "queued": [public(j) for j in queued],
+            "watched": sorted(read_json(SESSIONS, {}) or {}), "running": public(current), "yielded": [public(j) for j in yielded],
+            "queued": [public(j) for j in queued],
             "light": [public(j) for j in light], "light_queued": [public(j) for j in light_queued],
             "still": [public(j) for j in still], "still_queued": [public(j) for j in still_queued],
             "finished": [public(j) for j in finished], "unseen": news, "all_done": t if (current or queued) else now,
@@ -2001,6 +2012,9 @@ def exclusive_hold(jobs):
     main = jobs.get(granted(GRANT) or "")
     if main and main["status"] not in TERMINAL:
         return main if main.get("exclusive") else None
+    back = [j for j in yielded_jobs(jobs) if has_flag(j["id"], "takeback")]
+    if back:  # (it takes the turn back before the queue: see dispatch_main)
+        return back[0] if back[0].get("exclusive") else None
     queued = queue_order([j for j in jobs.values() if j["status"] == "queued" and not side(j) and waits(j)
                           and not on_hold(j)])
     return queued[0] if queued and queued[0].get("exclusive") else None
@@ -2307,6 +2321,20 @@ def dispatch_main(state, jobs):
     if grant:
         state["warnings"] = strays(ours, video)
         state["note"] = note or "running %s" % grant
+        return
+    back = [j for j in yielded_jobs(jobs) if has_flag(j["id"], "takeback")]
+    if back:  # rq resume of a job rq pause --yield paused: it takes the main turn back first, ahead of the queue
+        job = back[0]
+        state["warnings"] = strays(ours, video)
+        if jobs_running(jobs) >= JOBS_MAX:
+            state["note"] = "%s waits for a light job or still to end to take its turn back" % job["id"]
+            return
+        side_now = side_running(jobs) if job.get("exclusive") else []
+        if side_now:
+            state["note"] = "exclusive %s waits for %s to end to take its turn back" % (job["id"], ", ".join(
+                "%s/%s" % (j["project"], j["name"]) for j in side_now))
+            return
+        state["note"] = ("took back its turn: %s" if take_back(job, jobs) else "%s changed before it took its turn back") % job["id"]
         return
     queued = queue_order([j for j in jobs.values() if j["status"] == "queued" and not side(j) and waits(j)
                           and not on_hold(j)])
@@ -3677,6 +3705,15 @@ def cmd_pause(args, pause=True):
     job = find_job(args.id)
     if not pause and job["status"] == "queued" and job.get("was") in SIDE:
         return resume_moved(job)
+    if pause and getattr(args, "yield_turn", False):
+        return pause_yield(job)
+    if not pause and has_flag(job["id"], "yield"):
+        if job["status"] in TERMINAL:
+            sys.exit("rq: %s has ended" % job["id"])
+        set_flag(job["id"], "takeback")
+        print("rq: %s gets its turn back as soon as the main turn is free (ahead of the queue), and continues then"
+              % job["id"])
+        return
     with jobs_lock():
         job = load_job(job["id"]) or job
         group = job_group(job) if job["status"] == "running" else None
@@ -3691,6 +3728,61 @@ def cmd_pause(args, pause=True):
         set_flag(job["id"], "paused", pause)
         update_job(job["id"], stopped=open_stop if pause else close_stop)
     print("rq: %s %s (it keeps its turn)" % ("paused" if pause else "resumed", job["id"]))
+
+
+def pause_yield(job):
+    """rq pause ID --yield: pause the job with the main turn (SIGSTOP) and give the turn to the queue, so the jobs
+    behind it run (and, if it is exclusive, the light jobs and stills) while it waits, stopped, with its memory.
+    rq resume ID then has it take the turn back as soon as the main turn is free, ahead of the queue (takeback in
+    dispatch_main); the dispatcher continues it (SIGCONT). Only the dispatcher and the record change: the job's
+    supervisor doesn't know, so it works for jobs that started before rq had it."""
+    with jobs_lock():
+        job = load_job(job["id"]) or job
+        if side(job) or job["status"] != "running" or granted(GRANT) != job["id"]:
+            sys.exit("rq: %s isn't running with the main turn" % job["id"])
+        group = job_group(job)
+        if not group:
+            sys.exit("rq: %s isn't running" % job["id"])
+        if not has_flag(job["id"], "paused"):
+            try:
+                sent = signal_group(group, signal.SIGSTOP)
+            except PermissionError as e:
+                sys.exit("rq: could not pause %s: %s" % (job["id"], e.strerror or e))
+            if not sent:
+                sys.exit("rq: %s isn't running" % job["id"])
+            set_flag(job["id"], "paused")
+            update_job(job["id"], stopped=open_stop)
+        set_flag(job["id"], "yield")
+        update_job(job["id"], yielded=time.time())
+        remove_turn(GRANT, job["id"])
+    print("rq: paused %s and gave its turn to the queue; %s has it take the turn back when the main turn is free"
+          % (job["id"], rq_cmd("resume", job["id"])))
+
+
+def yielded_jobs(jobs):
+    """Jobs rq pause --yield paused that gave the main turn away and still wait, stopped, for it."""
+    return sorted([j for j in jobs.values() if j["status"] == "running" and not side(j)
+                   and has_flag(j["id"], "yield")], key=lambda j: j.get("yielded") or 0)
+
+
+def take_back(job, jobs):
+    """Give a yielded job the main turn again and continue it, under the jobs lock (rq pause takes it too)."""
+    with jobs_lock():
+        job = load_job(job["id"]) or job
+        if job["status"] != "running" or not has_flag(job["id"], "yield") or granted(GRANT):
+            return False
+        give_turn(GRANT, job["id"])
+        group = job_group(job)
+        for kind in ("yield", "takeback", "paused"):
+            set_flag(job["id"], kind, False)
+        new = update_job(job["id"], stopped=close_stop, yielded=None)
+        jobs[job["id"]] = new or job
+        if group:
+            try:
+                signal_group(group, signal.SIGCONT)
+            except OSError as e:
+                print("rq: %s: could not continue it: %r" % (job["id"], e), flush=True)
+    return True
 
 
 def resume_moved(job):
@@ -3896,6 +3988,11 @@ def cmd_status(args):
         print("\nrunning:  %s  %s/%s  %s elapsed, expected %s, done ~%s%s%s" % (
             r["id"], r["project"], r["name"], fmt_duration(r["elapsed"]), fmt_duration(r["expected"]),
             fmt_time(r["eta"]), "  PAUSED" if r["paused"] else "", seen(r)))
+    for j in snap.get("yielded") or []:
+        print("\npaused:   %s  %s/%s  %s run of %s, its turn given to the queue: %s%s" % (
+            j["id"], j["project"], j["name"], fmt_duration(j.get("ran")), fmt_duration(j.get("expected")),
+            "takes it back when the main turn is free" if j.get("takeback") else
+            "%s has it take the turn back" % rq_cmd("resume", j["id"]), seen(j)))
     x = snap.get("exclusive")
     if x:
         print("\nheld:     no light job or still starts: %s" % (
@@ -4203,8 +4300,11 @@ def main():
     sup.add_argument("--sig", type=int)
     s = sub.add_parser("status")
     s.add_argument("--json", action="store_true")
-    for name in ("cancel", "pause", "resume"):
+    for name in ("cancel", "resume"):
         sub.add_parser(name).add_argument("id")
+    pa = sub.add_parser("pause")
+    pa.add_argument("id")
+    pa.add_argument("--yield", dest="yield_turn", action="store_true")
     h = sub.add_parser("hold")
     h.add_argument("id")
     h.add_argument("--free")

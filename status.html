@@ -333,8 +333,15 @@ async function refresh() {
         <span class="tag">${j.kind === "still" ? "still" : "light"}</span>${seenTags(j)}</div>
       <div class="row sub" style="margin-top:6px"><span>started ${t(j.started || j.submitted)}</span><span>${dur(j.elapsed)} elapsed</span></div>
       ${programText(j)}</div>`;
+  // rq pause --yield: a job stopped with its memory, its main turn given to the queue until it takes it back
+  const yieldCard = j => `<div class="card" style="margin-top:8px">
+      <div class="row"><span class="proj">${esc(j.project)}</span><span class="name">${esc(j.name)}</span>${jobLogos(j)}
+        <span class="tag paused" title="rq pause --yield: stopped where it was, its turn given to the queue">paused · turn given away</span>${exTag(j)}${seenTags(j)}</div>
+      <div class="row sub" style="margin-top:6px"><span>started ${t(j.started)}</span><span>${dur(j.ran)} run</span><span>expected ${dur(j.expected)}</span>
+        <span>${j.takeback ? "takes its turn back when the main turn is free" : "waits for rq resume"}</span></div></div>`;
+  const yielded = (s.yielded || []).map(yieldCard).join("");
   $("running").innerHTML = ((r || light.length) ? (r ? heavyCard(r) : `<div class="empty">No queued job is rendering.</div>`) + light.map(lightCard).join("")
-    : `<div class="empty">No queued job is rendering.</div>`) + heldNote;
+    : `<div class="empty">No queued job is rendering.</div>`) + yielded + heldNote;
 
   const w = d.warnings || [];
   const line = x => `<div>${esc(x.project)} · ${esc(x.what)}${x.paused ? " (paused)" : ""} · ${x.count > 1 ? x.count + " processes" : "pid " + x.pid}${x.cpu ? " · " + (x.cpu / 100).toFixed(1) + " cores" : ""}</div>`;
