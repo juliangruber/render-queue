@@ -97,12 +97,28 @@ the CLAUDE.md that imports this file names both. When the queue session says the
 - Don't reorder the queue yourself. If the user says "go" for a job, ask the queue session to move it first (or tell
   the user to). You may also always ask the queue session to move your own jobs, without a "go" (the user's rule,
   2026-11-18): say which jobs go where (first, or right before or after which job) and why. Never ask about other
-  sessions' jobs. The queue session can also hold one of your queued jobs in its place, for example until there is
+  sessions' jobs. Since 2026-12-27 a move may also pass other sessions' earlier jobs without the user's "go" (his
+  standing go): ask the queue session, say what waits on the job, and it makes the move and tells the sessions it
+  costs. The queue session can also hold one of your queued jobs in its place, for example until there is
   enough free disk space for it (`rq hold ID --free 30G`); ask it to.
 - A job that needs a lot of disk space (a film check, a long frame sequence) can wait for it from the start: with
   `--free 25G` on `rq run`, `rq light` or `rq still` it keeps its place in the queue but starts only once 25 GB are
   free (jobs behind it may go first meanwhile). `rq status` shows it as "HELD until 25 GB are free". Only the user decides whether a light job may
   run longer than 5 minutes.
+- A job that takes a lot of memory (a render, a big proof or suite) says so: `--mem 30G` on `rq run`, `rq light` or
+  `rq still`, its measured peak in GiB. No job starts while less than 10 GiB of memory would stay available after it
+  (the user's rule, 2026-12-27: on 2026-12-21 the Mac ran out with jobs paused beside a big one, stopped answering its
+  watchdog and restarted, and every running job was lost). A paused job keeps its memory. `rq status` shows the
+  memory available and any job waiting for it.
+- Each step cleans up after itself (the user's rule, 2026-12-27, for every project; free disk went from 350 GiB to
+  95 in five days):
+  - Every job or step names its scratch (the folders it writes only for itself).
+  - When it ends with success, it keeps only its record (logs, verdicts, checksums, whatever a later step reads)
+    and deletes the rest of its scratch.
+  - When it fails, its scratch stays until that step's next pass succeeds.
+  - It never touches another job's cwd or outputs, or a project's live or protected trees.
+  - A cleaner that keeps the disk above its floor stays as each project's backstop. The shared helper for this is
+    stepclean.py (stdlib only, a per-project config); ask the film session where it lives.
 - Pause or stop only your own processes, by exact PID, and leave no processes behind when a job is done. rq's
   processes (`rq _supervise ID` and the job under it) belong to rq even after your session restarts. Never kill
   them; use `rq cancel ID`.
