@@ -77,6 +77,7 @@ From then on you tell the queue session what to change, and it runs:
 | a job will take longer or shorter | `rq estimate ID 2h` |
 | a queued job mustn't start yet (e.g. into a full disk; a session can also submit with `rq run --free 25G ...`) | `rq hold ID --free 30G` (it keeps its place and starts once 30 GB are free; the jobs behind it go first), or `rq hold ID` until `rq hold ID --off` |
 | a job takes a lot of memory (its measured peak) | `rq run --mem 40G ...` (it starts only while 40 GiB plus the 10 GiB margin are available; while it runs, the queue counts what it may still take). No job starts while less than 10 GiB would stay available, and a main queue job waiting for memory keeps light jobs and stills from taking it. `rq status` shows the memory available |
+| see what fills the disk | `rq disk` (each project's share and its change; `rq disk gewalt` lists its folders). The dispatcher scans the project folders and their scratchpads once an hour, niced; `rq status` shows its alerts: a project that grew 50 GiB in a day, one that grew 20 GiB in 3 days with nothing freed, free space within 20 GiB of the 100 GiB floor. rq never deletes anything |
 | stop a job | `rq cancel ID` |
 | hold a running job, keeping its turn | `rq pause ID`, later `rq resume ID` |
 | pause the main job and let the queue run meanwhile (the user's say) | `rq pause ID --yield`, later `rq resume ID` |
@@ -298,6 +299,8 @@ rq estimate ID 90m           (set or correct a job's expected duration)
 rq hold ID [--free 30G]      (a queued job keeps its place but doesn't start: until rq hold ID --off, or until
                              that much disk space is free; the jobs behind it go first)
 rq run --mem 40G ...         (the job's memory peak, GiB: it starts only while that plus 10 GiB are available)
+rq disk [PROJECT]            (free space, what each project's files take, private and apparent, the change in 24 h,
+                             the folders that grew, and the disk alerts; from the dispatcher's hourly scan)
 rq start [--port 8642]       (start the dispatcher and the status page detached, one per machine)
 rq daemon [--port 8642]      (the same in the foreground)
 ```

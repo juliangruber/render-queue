@@ -86,6 +86,7 @@ import socket
 import stat
 import statistics
 import string
+import struct
 import subprocess
 import sys
 import threading
@@ -2473,6 +2474,220 @@ def dispatch_main(state, jobs, gate=None):
     state["note"] = "granted %s" % job["id"]
 
 
+# ---------- disk: what each project writes ----------
+# The queue session's job (the user's rule, 2026-12-27): watch free disk, keep a tally of what each project writes, and
+# tell a project's session when its share grows fast or its cleanup frees nothing. rq never deletes anything here.
+
+DISK_DIR = os.path.join(STATE, "disk")  # scan-YYYYMMDD-HHMM.json, one an hour; alerts.json
+DISK_SCAN_EVERY = int(os.environ.get("RQ_DISK_SCAN_EVERY", 3600))
+DISK_KEEP_DAYS = 14
+DISK_FOLDER_MIN = 2**30 // 4  # folders under this much (apparent and private) aren't listed one by one
+DISK_FLOOR = 100 * 2**30  # the user's floor (GiB, as df -g shows it), 2026-11
+DISK_NEAR = 20 * 2**30  # an alert once free space is this close to the floor
+GROW_DAY = 50 * 2**30  # an alert when a project's private bytes grow this much in 24 h
+GROW_STUCK = 20 * 2**30  # ... or this much in 72 h without a scan that shows any of it freed
+FREED_MIN = 2**30  # a scan-to-scan drop that counts as freed
+
+_privsize = []
+
+
+def private_size(path):
+    """The bytes deleting this file would free (APFS: its blocks not shared with clones), or None."""
+    if not _privsize:
+        import ctypes, ctypes.util
+
+        class AttrList(ctypes.Structure):
+            _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_ushort),
+                        ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32), ("dirattr", ctypes.c_uint32),
+                        ("fileattr", ctypes.c_uint32), ("forkattr", ctypes.c_uint32)]
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        except OSError:
+            libc = None
+        _privsize.append((libc, AttrList, ctypes))
+    libc, AttrList, ctypes = _privsize[0]
+    if not libc:
+        return None
+    # ATTR_CMN_RETURNED_ATTRS, ATTR_CMNEXT_PRIVATESIZE; FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED
+    al = AttrList(5, 0, 0x80000000, 0, 0, 0, 0x8)
+    buf = ctypes.create_string_buffer(64)
+    if libc.getattrlist(os.fsencode(path), ctypes.byref(al), buf, 64, 0x1 | 0x20) != 0:
+        return None
+    returned = struct.unpack_from("5I", buf, 4)
+    return struct.unpack_from("q", buf, 24)[0] if returned[4] & 0x8 else None
+
+
+def scan_tree(top, label, depth, folders):
+    """Sums the files under top into folders[label/first parts of their path, `depth` deep]: [apparent, private,
+    newest mtime]. Symlinks aren't followed."""
+    total = [0, 0, 0]
+
+    def add(key, size, priv, mtime):
+        f = folders.setdefault(key, [0, 0, 0])
+        f[0] += size
+        f[1] += priv
+        f[2] = max(f[2], mtime)
+
+    def walk(path, parts):
+        try:
+            it = os.scandir(path)
+        except OSError:
+            return
+        with it:
+            for e in it:
+                try:
+                    if e.is_symlink():
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        walk(e.path, parts + [e.name] if len(parts) < depth else parts)
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                priv = private_size(e.path) if st.st_size > 2**20 else None
+                priv = st.st_blocks * 512 if priv is None else priv
+                add("/".join([label] + parts), st.st_size, priv, int(st.st_mtime))
+                total[0] += st.st_size
+                total[1] += priv
+                total[2] = max(total[2], int(st.st_mtime))
+
+    walk(top, [])
+    return total
+
+
+def scan_projects():
+    """One scan: free space and each video project's folder and scratchpads, by folder."""
+    names = {j.get("project") for j in all_jobs()} | set(read_json(SESSIONS, {}) or {})
+    out = {"at": time.time(), "free": shutil.disk_usage(STATE).free, "projects": {}}
+    for name in sorted(n for n in names if n and plain_project(n) and n != SELF):
+        dirs = project_dirs(name)
+        if not dirs or not os.path.isdir(dirs[0]):
+            continue
+        folders, sums = {}, [0, 0, 0]
+        for i, d in enumerate(dirs):
+            label = "." if i == 0 else "scratch/" + os.path.basename(d)
+            t = scan_tree(d, label, 3 if i == 0 else 4, folders)
+            sums = [sums[0] + t[0], sums[1] + t[1], max(sums[2], t[2])]
+        big = {k: v for k, v in folders.items() if max(v[0], v[1]) >= DISK_FOLDER_MIN}
+        out["projects"][name] = {"apparent": sums[0], "private": sums[1], "newest": sums[2], "folders": big}
+    return out
+
+
+def disk_scans():
+    """The scans kept, oldest first."""
+    try:
+        names = sorted(n for n in os.listdir(DISK_DIR) if n.startswith("scan-") and n.endswith(".json"))
+    except OSError:
+        return []
+    return [s for s in (read_json(os.path.join(DISK_DIR, n)) for n in names) if s]
+
+
+def scan_near(scans, ago):
+    """The scan closest to `ago` seconds before the last one, if one is at least half that old."""
+    if len(scans) < 2:
+        return None
+    want = scans[-1]["at"] - ago
+    best = min(scans[:-1], key=lambda s: abs(s["at"] - want))
+    return best if scans[-1]["at"] - best["at"] >= ago / 2 else None
+
+
+def disk_alerts(scans):
+    """What a project's session should hear: [{id, project, text}]."""
+    if not scans:
+        return []
+    last, alerts = scans[-1], []
+    day, three = scan_near(scans, 86400), scan_near(scans, 3 * 86400)
+    for name, p in last["projects"].items():
+        def growth(old):
+            q = (old or {}).get("projects", {}).get(name)
+            return None if not q else p["private"] - q["private"]
+
+        def top(old, n=3):
+            q = ((old or {}).get("projects", {}).get(name) or {}).get("folders", {})
+            rows = sorted(((v[1] - q.get(k, [0, 0])[1], k) for k, v in p["folders"].items()), reverse=True)
+            return ", ".join("%s +%.0f" % (k, g / 2**30) for g, k in rows[:n] if g >= DISK_FOLDER_MIN)
+
+        g = growth(day)
+        if g is not None and g >= GROW_DAY:
+            alerts.append({"id": "grow-%s-%s" % (name, time.strftime("%m%d", time.localtime(last["at"]))),
+                           "project": name, "text": "%s grew %.0f GiB in %s (private bytes; now %.0f GiB). Most: %s" % (
+                               name, g / 2**30, fmt_duration(last["at"] - day["at"]), p["private"] / 2**30,
+                               top(day) or "spread out")})
+        g3 = growth(three)
+        if g3 is not None and g3 >= GROW_STUCK:
+            window = [s for s in scans if s["at"] >= three["at"] and name in s["projects"]]
+            freed = any(a["projects"][name]["private"] - b["projects"][name]["private"] >= FREED_MIN
+                        for a, b in zip(window, window[1:]))
+            if not freed:
+                alerts.append({"id": "stuck-%s-%s" % (name, time.strftime("%m%d", time.localtime(last["at"]))),
+                               "project": name, "text": "%s grew %.0f GiB in %s and no scan in that time saw any of "
+                               "it freed: is its step cleanup or floor cleaner running? Most: %s" % (
+                                   name, g3 / 2**30, fmt_duration(last["at"] - three["at"]), top(three) or "spread out")})
+    if last["free"] < DISK_FLOOR + DISK_NEAR:
+        alerts.append({"id": "free-%s" % time.strftime("%m%d%H", time.localtime(last["at"])), "project": None,
+                       "text": "only %.0f GiB free (the floor is %.0f GiB)" % (last["free"] / 2**30, DISK_FLOOR / 2**30)})
+    return alerts
+
+
+def cmd_diskscan(args):
+    """rq _diskscan (the dispatcher starts it, niced, once an hour): one scan, then the alerts."""
+    os.makedirs(DISK_DIR, exist_ok=True)
+    scan = scan_projects()
+    write_json(os.path.join(DISK_DIR, time.strftime("scan-%Y%m%d-%H%M.json", time.localtime(scan["at"]))), scan)
+    for n in os.listdir(DISK_DIR):
+        p = os.path.join(DISK_DIR, n)
+        if n.startswith("scan-") and time.time() - os.path.getmtime(p) > DISK_KEEP_DAYS * 86400:
+            os.remove(p)
+    old = {a["id"]: a for a in (read_json(os.path.join(DISK_DIR, "alerts.json"), []) or [])}
+    alerts = disk_alerts(disk_scans())
+    for a in alerts:
+        a["since"] = (old.get(a["id"]) or {}).get("since") or scan["at"]
+    write_json(os.path.join(DISK_DIR, "alerts.json"), alerts)
+    return 0
+
+
+def start_diskscan(state):
+    """From the dispatcher's loop: a scan once DISK_SCAN_EVERY has passed since the last one started, niced and
+    detached, one at a time."""
+    last = state.get("diskscan") or {}
+    if last.get("pid") and alive(last["pid"]):
+        return
+    if time.time() - last.get("at", 0) < DISK_SCAN_EVERY:
+        return
+    os.makedirs(DISK_DIR, exist_ok=True)
+    with open(os.path.join(DISK_DIR, "scan.log"), "a") as log:
+        proc = subprocess.Popen(["nice", "-n", "15", sys.executable, RQ_PATH, "_diskscan"], stdout=log,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    state["diskscan"] = {"at": time.time(), "pid": proc.pid}
+
+
+def cmd_disk(args):
+    """rq disk [PROJECT]: free space, each project's share and its change, the folders that grew, the alerts."""
+    scans = disk_scans()
+    if not scans:
+        print("rq: no disk scan yet (the dispatcher makes one an hour; rq _diskscan makes one now)")
+        return 0
+    last, day = scans[-1], scan_near(scans, 86400)
+    print("disk: %.0f GiB free (df -g), the floor %.0f GiB; scanned %s" % (
+        shutil.disk_usage(STATE).free / 2**30, DISK_FLOOR / 2**30, fmt_time(last["at"])))
+    print("private: what deleting it would free (clones' shared blocks left out); apparent: the files' sizes")
+    for name, p in sorted(last["projects"].items(), key=lambda kv: -kv[1]["private"]):
+        q = (day or {}).get("projects", {}).get(name)
+        change = " (%+.0f GiB in %s)" % ((p["private"] - q["private"]) / 2**30, fmt_duration(last["at"] - day["at"])) if q else ""
+        print("  %-12s %6.0f GiB private, %6.0f GiB apparent%s" % (name, p["private"] / 2**30, p["apparent"] / 2**30, change))
+        if args.project and args.project != name:
+            continue
+        qf = (q or {}).get("folders", {})
+        rows = sorted(p["folders"].items(), key=lambda kv: -(kv[1][1] - qf.get(kv[0], [0, 0])[1]) if q else -kv[1][1])
+        for k, v in rows[:(40 if args.project else 5)]:
+            grew = " %+.1f" % ((v[1] - qf.get(k, [0, 0])[1]) / 2**30) if q else ""
+            print("      %7.1f GiB%s  %s  (last written %s)" % (v[1] / 2**30, grew, k,
+                                                         time.strftime("%m-%d %H:%M", time.localtime(v[2]))))
+    for a in read_json(os.path.join(DISK_DIR, "alerts.json"), []) or []:
+        print("ALERT %s: %s" % (a["id"], a["text"]))
+    return 0
+
+
 def cmd_daemon(args):
     setup()
     lock = open(os.path.join(STATE, "dispatcher.lock"), "w")
@@ -2492,6 +2707,10 @@ def cmd_daemon(args):
             dispatch_once(state)
         except Exception as e:  # keep dispatching; show the error on the page
             state["note"] = "error: %r" % e
+        try:
+            start_diskscan(state)
+        except Exception as e:
+            print("rq: starting the disk scan: %r" % e, flush=True)
         if time.time() - tidied > 60:
             tidied = time.time()
             try:
@@ -4061,6 +4280,8 @@ def cmd_status(args):
         print("gpu: %d%% of %s GPU cores (average over 10 s)" % (g["util"], g.get("cores") or "?"))
     if d.get("disk") is not None and d["disk"] < DISK_LOW:
         print("disk: only %.1f GB free: jobs that write pictures may fail" % (d["disk"] / 1e9))
+    for a in read_json(os.path.join(DISK_DIR, "alerts.json"), []) or []:
+        print("disk alert: %s (rq disk shows the tally)" % a["text"])
     m = d.get("mem") or {}
     if m.get("avail") is not None:
         print("memory: %.0f GiB available%s; a job starts only while %.0f GiB stay free" % (
@@ -4408,6 +4629,10 @@ def main():
     pa = sub.add_parser("pause")
     pa.add_argument("id")
     pa.add_argument("--yield", dest="yield_turn", action="store_true")
+    dk = sub.add_parser("disk", help="free space, what each project's files take and how that changed, and the "
+                                     "disk alerts (from the hourly scan)")
+    dk.add_argument("project", nargs="?", help="list this project's folders")
+    sub.add_parser("_diskscan")
     h = sub.add_parser("hold")
     h.add_argument("id")
     h.add_argument("--free")
@@ -4442,7 +4667,7 @@ def main():
     if args.cmd in ("wait", "mine", "_supervise"):
         sys.exit({"wait": cmd_wait, "mine": cmd_mine, "_supervise": cmd_supervise}[args.cmd](args))
     {"status": cmd_status, "cancel": cmd_cancel, "pause": cmd_pause,
-     "resume": lambda a: cmd_pause(a, False), "move": cmd_move, "keep": cmd_keep, "hold": cmd_hold, "estimate": cmd_estimate, "log": cmd_log, "daemon": cmd_daemon,
+     "resume": lambda a: cmd_pause(a, False), "move": cmd_move, "keep": cmd_keep, "hold": cmd_hold, "disk": cmd_disk, "_diskscan": cmd_diskscan, "estimate": cmd_estimate, "log": cmd_log, "daemon": cmd_daemon,
      "start": cmd_start}[args.cmd](args)
 
 

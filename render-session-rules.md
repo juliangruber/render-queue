@@ -118,6 +118,11 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   - When it fails, its scratch stays until that step's next pass succeeds.
   - It never touches another job's cwd or outputs, or a project's live or protected trees.
   - A cleaner that keeps the disk above its floor stays as each project's backstop.
+  - The queue session manages the disk (the user's rule, 2026-12-27). It watches free space, keeps a tally of what
+    each project writes (`rq disk`, an hourly scan by folder, with dates and private bytes, since APFS clones make
+    file sizes overcount), and holds jobs at a project's floor (`--free`). It tells a project's session when its
+    share grows fast, or when its cleanup or floor cleaner frees nothing. It never deletes anything: each project
+    deletes only its own files, through stepclean and its own floor cleaner.
   - The shared helper is the postchain package's tools/stepclean.py (one stage, stdlib only; not on postchain's
     main yet). Each project keeps its own config and calls the package's copy, never a copy of its own. This file
     holds the rule; film's PROTOCOL.md ("Each step cleans up after itself") and techniques/step-cleans-up.md hold the
