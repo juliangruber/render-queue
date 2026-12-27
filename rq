@@ -125,6 +125,9 @@ ROOT_DASHED = re.sub(r"[^A-Za-z0-9]", "-", ROOT)  # as Claude Code names scratch
 SELF = os.path.basename(HOME)  # the queue's own folder, never a project
 PORT = 8642
 DISK_LOW = 20e9  # rq status warns below this much free space on the state disk
+# a job starts only while this much memory stays available after it (the user's rule, 2026-12-27: a Mac out of
+# memory stops answering its watchdog and restarts, as on 2026-12-21 with jobs paused beside a big one)
+MEM_MARGIN = float(os.environ.get("RQ_MEM_MARGIN", 10)) * 2**30
 TICK = 2
 QUIET_NICE = 10  # processes at this niceness or more don't block the queue (stills, previews, tests)
 GROUP_HEAVY_CPU = 80  # a project's process group using this much CPU (%) outside the queue blocks it
@@ -297,6 +300,12 @@ def parse_size(text):
     return int(float(m.group(1)) * (1e9 if m.group(2).upper() == "G" else 1e6)) if m else None
 
 
+def parse_mem(text):
+    """40G, 40GB, 500M: bytes in binary units (GiB, as Activity Monitor and top count memory), or None."""
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([GM])i?B?$", (text or "").strip(), re.I)
+    return int(float(m.group(1)) * (2**30 if m.group(2).upper() == "G" else 2**20)) if m else None
+
+
 def set_hold(job_id, need):
     with open(flag(job_id, "hold"), "w") as f:
         f.write(str(need))
@@ -422,6 +431,65 @@ def sysctl(name):
         return subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True).stdout.strip() or None
     except OSError:
         return None
+
+
+_memsize = []
+
+
+def mem_available():
+    """Memory available to new work, in bytes, as the kernel judges it (kern.memorystatus_level, the percentage
+    memory_pressure shows: free, inactive and purgeable pages), or None. RQ_MEM_AVAIL (GiB) in tests."""
+    if os.environ.get("RQ_MEM_AVAIL"):
+        return float(os.environ["RQ_MEM_AVAIL"]) * 2**30
+    if not _memsize:
+        _memsize.append(int(sysctl("hw.memsize") or 0))
+    try:
+        return int(sysctl("kern.memorystatus_level")) / 100 * _memsize[0]
+    except (TypeError, ValueError):
+        return None
+
+
+def group_rss(pgid):
+    """The resident memory of a process group, in bytes."""
+    try:
+        out = subprocess.run(["ps", "-g", str(pgid), "-o", "rss="], capture_output=True, text=True).stdout
+    except OSError:
+        return 0
+    return sum(int(x) for x in out.split() if x.isdigit()) * 1024
+
+
+def mem_gate(jobs):
+    """What the memory gate starts from this tick: the memory available, less what running jobs that declared
+    their peak (rq run --mem) will still take on top of what they hold now."""
+    avail = mem_available()
+    if avail is None:
+        return None
+    coming = 0
+    for j in jobs.values():
+        if j.get("mem") and j["status"] in ("granted", "running"):
+            coming += max(0, j["mem"] - (group_rss(j["pgid"]) if j.get("pgid") else 0))
+    return {"avail": avail, "coming": coming, "left": avail - coming}
+
+
+def mem_waits(gate, job):
+    """A note if starting the job would leave less than MEM_MARGIN available, else None. A job that ran before
+    (paused in the queue) holds its memory already: it adds only the margin."""
+    if not gate:
+        return None
+    need = 0 if job.get("pgid") else (job.get("mem") or 0)
+    if gate["left"] - need >= MEM_MARGIN:
+        return None
+    return "%s waits for memory: %.0f GiB available%s%s, %.0f GiB must stay free" % (
+        job["id"], gate["avail"] / 2**30,
+        ", %.0f GiB of it still to come for running jobs" % (gate["coming"] / 2**30) if gate["coming"] else "",
+        ", it needs %.0f GiB" % (need / 2**30) if need else "", MEM_MARGIN / 2**30) + (
+        " (%s, next in the main queue, waits for memory too and keeps its %.0f GiB)" % gate["kept"]
+        if gate.get("kept") else "")
+
+
+def mem_took(gate, job):
+    if gate and not job.get("pgid"):
+        gate["left"] -= job.get("mem") or 0
 
 
 def boot_id():
@@ -2065,7 +2133,7 @@ def apply_keep(jobs):
                 pass
 
 
-def dispatch_side(jobs, kind, hold=False):
+def dispatch_side(jobs, kind, hold=False, gate=None, state=None):
     """A side queue (light jobs, or stills): one job of its kind at a time, in queue order; the light queue two
     while no job has the main turn; stills one more while the main queue is empty (nothing running or queued) and
     the light queue's turns (one, or two) while that is empty; JOBS_MAX jobs at most in all queues. A job that started on such a turn runs on when work
@@ -2101,12 +2169,18 @@ def dispatch_side(jobs, kind, hold=False):
         path = next((p for p in paths if not granted(p)), None)
         if not path or (path != paths[0] and (job.get("any_slot") or 0) < SLOT_NEEDS[kind]):
             return  # (in queue order: a job that can't take this turn waits for the first)
+        short = mem_waits(gate, job)
+        if short:  # (in queue order too)
+            if state is not None:
+                state["mem_note"] = short
+            return
         # the record first: its client may start as soon as the turn file names it
         new = update_job(job["id"], only_if=lambda j: j["status"] == "queued" and j.get("kind") == kind
                          and not has_flag(j["id"], "cancel"), status="granted", granted=time.time())
         if not new:
             return
         jobs[job["id"]] = new
+        mem_took(gate, job)
         give_turn(path, job["id"])
 
 
@@ -2282,10 +2356,13 @@ def dispatch_once(state):
         sweep(jobs)
         repair_grants(jobs)
         apply_keep(jobs)
-        dispatch_main(state, jobs)  # (first: a job it grants the main turn leaves the light queue one turn)
+        gate = mem_gate(jobs)
+        state["mem"] = gate
+        state.pop("mem_note", None)
+        dispatch_main(state, jobs, gate)  # (first: a job it grants the main turn leaves the light queue one turn)
         hold = bool(exclusive_hold(jobs))
         for kind in SIDE:
-            dispatch_side(jobs, kind, hold)
+            dispatch_side(jobs, kind, hold, gate, state)
     finally:
         state["queue"] = queue_view(jobs)
 
@@ -2295,7 +2372,7 @@ def video_projects(jobs):
     return {j.get("project") for j in jobs.values()} | set(read_json(SESSIONS, {}) or {})
 
 
-def dispatch_main(state, jobs):
+def dispatch_main(state, jobs, gate=None):
     video = video_projects(jobs)
     ours = [j for j in jobs.values() if j["status"] == "running" or (j["status"] == "queued" and j.get("pgid"))]
     grant = granted()
@@ -2367,6 +2444,13 @@ def dispatch_main(state, jobs):
             state["note"] = "exclusive %s waits for %s to end" % (job["id"], ", ".join(
                 "%s/%s" % (j["project"], j["name"]) for j in side_now))
             return
+    short = mem_waits(gate, job)
+    if short:  # it keeps its place; nothing behind it passes it for this, and the light jobs and stills that start
+        state["note"] = short  # meanwhile leave it its memory, so it isn't kept waiting for ever
+        mem_took(gate, job)
+        if gate is not None and not job.get("pgid") and job.get("mem"):
+            gate["kept"] = (job["id"], job["mem"] / 2**30)
+        return
     now = time.time()
     if continues_here(job):  # an older client's job, moved by rq move ID queue: the dispatcher continues it
         give_turn(GRANT, job["id"])  # (the turn first: once it runs again it holds the turn; see the grant above)
@@ -2383,6 +2467,7 @@ def dispatch_main(state, jobs):
         state["note"] = "%s changed before it got its turn" % job["id"]
         return
     jobs[job["id"]] = new
+    mem_took(gate, job)
     first = [i for i in (read_json(ORDER, []) or []) if i != job["id"]]
     write_json(ORDER, first)
     state["note"] = "granted %s" % job["id"]
@@ -2687,6 +2772,10 @@ def cmd_run(args):
     if args.free and not free:
         print("rq: --free takes a size like 25G or 500M. Nothing was queued.", file=sys.stderr)
         return EXIT_USAGE
+    mem = parse_mem(args.mem) if args.mem else None
+    if args.mem and not mem:
+        print("rq: --mem takes a size like 40G (GiB, as Activity Monitor counts). Nothing was queued.", file=sys.stderr)
+        return EXIT_USAGE
     try:  # before anything is written: this refusal is how a session learns to say where its job writes
         outputs = declare_outputs(args.outputs or [], args.no_output, cwd, project)
         if args.cmd == "still":
@@ -2768,6 +2857,8 @@ def cmd_run(args):
            "estimate": parse_duration(args.estimate), "client_pid": os.getpid(), "submitted": time.time(),
            "status": "queued", "kind": args.cmd if light else "heavy", "submitter": submitter(project),
            "boot": boot_id()}
+    if mem:
+        job["mem"] = mem
     if outputs:
         job["outputs"] = outputs  # (what the sheet shows: what is at these paths when it is opened)
     if args.no_output:
@@ -3970,6 +4061,13 @@ def cmd_status(args):
         print("gpu: %d%% of %s GPU cores (average over 10 s)" % (g["util"], g.get("cores") or "?"))
     if d.get("disk") is not None and d["disk"] < DISK_LOW:
         print("disk: only %.1f GB free: jobs that write pictures may fail" % (d["disk"] / 1e9))
+    m = d.get("mem") or {}
+    if m.get("avail") is not None:
+        print("memory: %.0f GiB available%s; a job starts only while %.0f GiB stay free" % (
+            m["avail"] / 2**30, ", %.0f GiB of it still to come for running jobs" % (m["coming"] / 2**30)
+            if m.get("coming") else "", MEM_MARGIN / 2**30))
+    if d.get("mem_note") and d["alive"]:
+        print("waiting: " + d["mem_note"])
     def seen(j):  # who sees a job: nobody watches it, its session ended, its owner is gone, nobody saw its result
         marks = ["exclusive"] if j.get("exclusive") else []
         if j.get("held") is not None:
@@ -4273,6 +4371,11 @@ def main():
         r.add_argument("--free", metavar="SIZE", help="e.g. 25G: the job keeps its place in the queue but doesn't "
                                                       "start until that much disk space is free (jobs behind it "
                                                       "may go first)")
+        r.add_argument("--mem", metavar="SIZE", help="e.g. 40G: the most memory the job takes (its measured peak). "
+                                                     "It starts only while that much plus the 10 GiB margin is "
+                                                     "available, and while it runs the queue counts what it may "
+                                                     "still take. Without it, a job only needs the margin free "
+                                                     "when it starts")
         again = r.add_mutually_exclusive_group()
         again.add_argument("--again", action="store_true",
                            help="queue it even if the same job is still queued or running and no task watches it")
