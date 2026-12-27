@@ -117,8 +117,12 @@ the CLAUDE.md that imports this file names both. When the queue session says the
     and deletes the rest of its scratch.
   - When it fails, its scratch stays until that step's next pass succeeds.
   - It never touches another job's cwd or outputs, or a project's live or protected trees.
-  - A cleaner that keeps the disk above its floor stays as each project's backstop. The shared helper for this is
-    stepclean.py (stdlib only, a per-project config); ask the film session where it lives.
+  - A cleaner that keeps the disk above its floor stays as each project's backstop.
+  - The shared helper is the postchain package's tools/stepclean.py (one stage, stdlib only; not on postchain's
+    main yet). Each project keeps its own config and calls the package's copy, never a copy of its own. This file
+    holds the rule; film's PROTOCOL.md ("Each step cleans up after itself") and techniques/step-cleans-up.md hold the
+    details: it fails closed (it deletes only inside the step's root, and refuses symlinks or `..` out of it), the
+    record lists what it deleted, and the floor cleaner's roots are checked at install.
 - Pause or stop only your own processes, by exact PID, and leave no processes behind when a job is done. rq's
   processes (`rq _supervise ID` and the job under it) belong to rq even after your session restarts. Never kill
   them; use `rq cancel ID`.
