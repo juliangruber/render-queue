@@ -2544,7 +2544,7 @@ def scan_tree(top, label, depth, folders):
                     st = e.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                priv = private_size(e.path) if st.st_size > 2**20 else None
+                priv = private_size(e.path) if st.st_size else 0
                 priv = st.st_blocks * 512 if priv is None else priv
                 add("/".join([label] + parts), st.st_size, priv, int(st.st_mtime))
                 total[0] += st.st_size
