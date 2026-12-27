@@ -123,9 +123,11 @@ the CLAUDE.md that imports this file names both. When the queue session says the
     file sizes overcount), and holds jobs at a project's floor (`--free`). It tells a project's session when its
     share grows fast, or when its cleanup or floor cleaner frees nothing. It never deletes anything: each project
     deletes only its own files, through stepclean and its own floor cleaner.
-  - The shared helper is the postchain package's tools/stepclean.py (one stage, stdlib only; on postchain's main
-    since 8ab8add). Each project keeps its own config and calls the package's copy, never a copy of its own. Start
-    its watchers and shells from the project root or its snapshot: a run from a parent folder is refused. This file
+  - The shared helper is the postchain package's tools/stepclean/stepclean.py (one stage, stdlib only; on
+    postchain's main since 8ab8add, with stepclean.example.conf beside it). Each project keeps its own config and
+    calls the package's copy, never a copy of its own.
+  - Start rq watchers and shells from the project root or the job's snapshot, never from a folder above a step's
+    scratch. A watcher's cwd counts as a live tree, so stepclean refuses every step under it. This file
     holds the rule; film's PROTOCOL.md ("Each step cleans up after itself") and techniques/step-cleans-up.md hold the
     details: it fails closed (it deletes only inside the step's root, and refuses symlinks or `..` out of it), the
     record lists what it deleted, and the floor cleaner's roots are checked at install.
