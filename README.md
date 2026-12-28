@@ -77,6 +77,7 @@ From then on you tell the queue session what to change, and it runs:
 | a job will take longer or shorter | `rq estimate ID 2h` |
 | a queued job mustn't start yet (e.g. into a full disk; a session can also submit with `rq run --free 25G ...`) | `rq hold ID --free 30G` (it keeps its place and starts once 30 GB are free; the jobs behind it go first), or `rq hold ID` until `rq hold ID --off` |
 | a job takes a lot of memory (its measured peak) | `rq run --mem 40G ...` (it starts only while 40 GiB plus the 10 GiB margin are available; while it runs, the queue counts what it may still take). No job starts while less than 10 GiB would stay available, and a main queue job waiting for memory keeps light jobs and stills from taking it. `rq status` shows the memory available |
+| a job keeps only a few cores busy (a serial suite) | `rq run --cores 1 --mem 8G ...` (its busiest cores and its measured memory peak): it shares the machine with the next job in line that declared both, see "Jobs side by side" below. `--gpu` too if it loads the GPU |
 | see what fills the disk | `rq disk` (each project's share and its change; `rq disk gewalt` lists its folders). The dispatcher scans the project folders and their scratchpads once an hour, niced; `rq status` shows its alerts: a project that grew 50 GiB in a day, one that grew 20 GiB in 3 days with nothing freed, free space within 20 GiB of the 100 GiB floor. rq never deletes anything |
 | stop a job | `rq cancel ID` |
 | hold a running job, keeping its turn | `rq pause ID`, later `rq resume ID` |
@@ -198,6 +199,20 @@ prompt, it tells the session which of its jobs no task watches and which results
 - `--estimate` (e.g. `45m`, `2h30m`) feeds the status page's times and the job's deadline; `rq run` needs it (since
   2026-12-28), `rq estimate ID 90m` corrects it later. For light jobs and stills without it, the median of earlier
   successful runs with the same project and name is used.
+- **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):
+  - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
+    every main job running declared both, the next job in line that declared both starts beside them, on the
+    beside turn, if their cores add up to at most 16 (the machine's 18 less 2 for the sessions), at most one of them
+    declared `--gpu`, and its memory fits with the 10 GiB margin. With the 3 jobs at a time, two main jobs run at
+    most, so the light queue keeps a turn.
+  - A job that declared nothing holds the whole machine, as before: nothing starts beside it, and it waits for the
+    jobs side by side to end. Strictly in queue order: nothing behind it passes it. Exclusive jobs and full renders
+    never share.
+  - A job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than 110% of its `--mem`, gets a
+    line in its log, and nothing starts beside it until it ends.
+  - The last resort: below 5 GiB available with jobs side by side, rq pauses the one furthest past its `--mem` (else
+    the one that started beside) and continues it at 10 GiB again; its log says so. A paused job keeps its memory,
+    so the guard is the declared `--mem`, which must be the job's measured peak.
 - **Over-time jobs** (the user's rule, 2026-12-28, in place of his manual reviews; the CI job timeout pattern):
   - An estimate over 1h needs a one-line reason, `--why "..."` (on `rq run`, or on `rq estimate` when it raises one
     past 1h); the status page shows it under the job. A full render (`--full-render`) needs none.
@@ -320,6 +335,7 @@ rq estimates [--days 30] [--project P]   (estimates against running times, by pr
 rq hold ID [--free 30G]      (a queued job keeps its place but doesn't start: until rq hold ID --off, or until
                              that much disk space is free; the jobs behind it go first)
 rq run --mem 40G ...         (the job's memory peak, GiB: it starts only while that plus 10 GiB are available)
+rq run --cores 1 --mem 8G [--gpu] ...   (the cores it keeps busy: it may run beside other jobs that declared theirs)
 rq disk [PROJECT]            (free space, what each project's files take, private and apparent, the change in 24 h,
                              the folders that grew, and the disk alerts; from the dispatcher's hourly scan)
 rq start [--port 8642]       (start the dispatcher and the status page detached, one per machine)

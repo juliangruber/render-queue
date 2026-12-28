@@ -120,6 +120,13 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   (the user's rule, 2026-12-27: on 2026-12-21 the Mac ran out with jobs paused beside a big one, stopped answering its
   watchdog and restarted, and every running job was lost). A paused job keeps its memory. `rq status` shows the
   memory available and any job waiting for it.
+- A main queue job that keeps only a few cores busy (a serial suite, a single-threaded proof) declares them:
+  `rq run --cores 1 --mem 8G ...`, its busiest cores and its measured memory peak (both are needed). It then runs
+  beside the next job in line that declared both, while their cores fit in 16 and their memory in what is available
+  (the user's rule, 2026-12-29). Add `--gpu` if it loads the GPU. A job without `--cores` holds the whole machine, as
+  before. Declare honestly: a job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than its
+  `--mem`, stops others from starting beside it, and below 5 GiB available rq pauses it. Timing measurements stay
+  `--exclusive`.
 - Each step cleans up after itself (the user's rule, 2026-12-27, for every project; free disk went from 350 GiB to
   95 in five days):
   - Every job or step names its scratch (the folders it writes only for itself).

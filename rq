@@ -11,7 +11,8 @@ streams the job's output live and exits with the job's exit code. Stopping it
 whose turn it is and serves the status page.
 
   rq run --name NAME (--output PATH... | --no-output) --estimate 90m [--why "..."] [--project P] [--detach]
-         [--again | --replace] [--exclusive | --full-render] -- COMMAND [ARGS...]
+         [--again | --replace] [--exclusive | --full-render | --cores N --mem SIZE [--gpu]] -- COMMAND [ARGS...]
+                                (--cores with --mem: the job shares the machine with others that declared theirs)
                                 (--exclusive: alone on the machine until it ends, for measurements; --full-render:
                                  the same for a whole film or cut, never cancelled for overrunning; see README)
                                 (--estimate is required; over 1h it needs --why, except a full render. A job that
@@ -126,8 +127,11 @@ side = lambda j: j.get("kind") in SIDE  # a light job or a still, not (or no lon
 SLOTS = {"light": [GRANT_LIGHT, GRANT_LIGHT_2], "still": [GRANT_STILL] + GRANTS_STILL_MORE}
 # any_slot a supervisor must have written for a turn past a queue's first: 2 knows the stills' further turns
 SLOT_NEEDS = {"light": 1, "still": 2}
+# the main queue's turns beside its first, for jobs that declare their cores and memory (rq run --cores N --mem SIZE;
+# the user's rule, 2026-12-29: a single-core suite shouldn't hold the whole machine for hours)
+GRANTS_BESIDE = [os.path.join(STATE, "grant-beside")]  # one: JOBS_MAX leaves the light queue a turn
 JOBS_MAX = 3  # jobs at a time in all queues together, borrowed turns included (the user's rule, 2026-11-22)
-turn_paths = lambda kind: SLOTS.get(kind, [GRANT])
+turn_paths = lambda kind: SLOTS.get(kind, [GRANT] + GRANTS_BESIDE)
 ORDER = os.path.join(STATE, "order.json")
 OVERRUNS = os.path.join(STATE, "overruns.jsonl")  # one JSON line per reason, overrun, extension and cancel
 KEEP_RULES = os.path.join(STATE, "keep.json")  # rq keep --match: [{match, until, added}]
@@ -140,6 +144,17 @@ DISK_LOW = 20e9  # rq status warns below this much free space on the state disk
 # a job starts only while this much memory stays available after it (the user's rule, 2026-12-27: a Mac out of
 # memory stops answering its watchdog and restarts, as on 2026-12-21 with jobs paused beside a big one)
 MEM_MARGIN = float(os.environ.get("RQ_MEM_MARGIN", 10)) * 2**30
+# Jobs side by side in the main queue (rq run --cores N --mem SIZE, the user's rule, 2026-12-29): while every main
+# job running declared both, the next one in line that declared both starts beside them, if their cores add up to at
+# most CORES_BUDGET, at most one declared --gpu, its memory fits with the margin, and none of them uses more than it
+# declared (more cores than declared for CORES_OVER_FOR, or more memory than its --mem). A job that declared nothing
+# holds the whole machine, as before. Below MEM_STOP available with jobs side by side, the dispatcher pauses the one
+# furthest over its --mem (else the newest beside) so nothing grows further, and continues it at MEM_MARGIN again: a
+# paused job keeps its memory, so this is the last resort, not the guard; the guard is the declared --mem.
+CORES_BUDGET = int(os.environ.get("RQ_CORES") or max(1, (os.cpu_count() or 2) - 2))  # 2 left for the sessions
+CORES_OVER, CORES_OVER_FOR = 2, int(os.environ.get("RQ_CORES_OVER_FOR", 600))  # cores past its declaration, how long
+MEM_OVER = 1.1  # RSS past this share of a job's --mem counts as using more than it declared
+MEM_STOP = MEM_MARGIN / 2
 # Over-time jobs (the user's rule, 2026-12-28, in place of his manual reviews): a main queue job needs --estimate, and
 # one over WHY_OVER also a reason (--why). A running job that passes its estimate by its margin (half its estimate,
 # at least OVER_MIN, at most OVER_MAX) gets a deadline: its watcher wakes its session (exit EXIT_OVERRUN), and with no
@@ -459,8 +474,12 @@ _memsize = []
 def mem_available():
     """Memory available to new work, in bytes, as the kernel judges it (kern.memorystatus_level, the percentage
     memory_pressure shows: free, inactive and purgeable pages), or None. RQ_MEM_AVAIL (GiB) in tests."""
-    if os.environ.get("RQ_MEM_AVAIL"):
-        return float(os.environ["RQ_MEM_AVAIL"]) * 2**30
+    if os.environ.get("RQ_MEM_AVAIL"):  # (a number, or a file that holds one)
+        v = os.environ["RQ_MEM_AVAIL"]
+        if os.path.isfile(v):
+            with open(v) as f:
+                v = f.read()
+        return float(v) * 2**30
     if not _memsize:
         _memsize.append(int(sysctl("hw.memsize") or 0))
     try:
@@ -1088,6 +1107,16 @@ def snapshot():
             current["eta"] = now + max(0, exp - current["elapsed"]) if exp else None
         t = max(current["eta"], now) if current["eta"] else None
         known = t or now
+    besides = [j for j in jobs if j["id"] in {granted(p) for p in GRANTS_BESIDE} and j["status"] not in TERMINAL]
+    cpu = d.get("cpu") or {}
+    for job in besides + ([current] if current else []):
+        job["cores_now"] = cpu.get(job["id"])
+    for job in besides:  # (rq run --cores: beside the main turn's job)
+        exp = expected_duration(job, history)
+        job["expected"] = exp
+        job["elapsed"] = run_time(job, now) or 0 if job.get("started") else 0
+        job["paused"] = has_flag(job["id"], "paused")
+        job["eta"] = now + max(0, exp - job["elapsed"]) if exp else None
     for job in queued:
         exp = expected_duration(job, history)
         job["expected"] = exp
@@ -1122,7 +1151,7 @@ def snapshot():
                      "waits_for": [] if hold["id"] == grant else
                      ["%s/%s" % (j["project"], j["name"]) for j in side_running({j["id"]: j for j in jobs})]}
     return {"now": now, "exclusive": exclusive, "keep": keep_rules(now), "dispatcher": d,
-            "watched": sorted(read_json(SESSIONS, {}) or {}), "running": public(current), "yielded": [public(j) for j in yielded],
+            "watched": sorted(read_json(SESSIONS, {}) or {}), "running": public(current), "beside": [public(j) for j in besides], "yielded": [public(j) for j in yielded],
             "queued": [public(j) for j in queued],
             "light": [public(j) for j in light], "light_queued": [public(j) for j in light_queued],
             "still": [public(j) for j in still], "still_queued": [public(j) for j in still_queued],
@@ -2085,7 +2114,7 @@ def remove_turn(path, job_id):
 
 def repair_grants(jobs):
     """A job marked granted that holds no turn (the dispatcher stopped between the two writes) goes back in line."""
-    turns = lambda: {granted(path) for paths in [[GRANT]] + list(SLOTS.values()) for path in paths}
+    turns = lambda: {granted(path) for paths in [[GRANT] + GRANTS_BESIDE] + list(SLOTS.values()) for path in paths}
     for job in list(jobs.values()):
         if job["status"] == "granted" and job["id"] not in turns():
             new = update_job(job["id"], only_if=lambda j: j["status"] == "granted" and j["id"] not in turns(),
@@ -2117,8 +2146,17 @@ def side_running(jobs):
 def jobs_running(jobs):
     """How many jobs run (or are granted) in all queues: the job with the main turn, and the light jobs and stills
     side_running counts. JOBS_MAX caps it: a queue's own turn, too, waits while borrowed turns fill it."""
-    main = jobs.get(granted(GRANT) or "")
-    return bool(main and main["status"] not in TERMINAL) + len(side_running(jobs))
+    return len(main_running(jobs)) + len(side_running(jobs))
+
+
+def main_running(jobs):
+    """The main queue's jobs that hold a turn: the main turn's and those beside it (rq run --cores), in that order."""
+    out = []
+    for path in [GRANT] + GRANTS_BESIDE:
+        j = jobs.get(granted(path) or "")
+        if j and j["status"] not in TERMINAL and j not in out:
+            out.append(j)
+    return out
 
 
 def keep_rules(now=None):
@@ -2368,6 +2406,186 @@ def continue_moved(job):
     return new
 
 
+def names_of(js):
+    return ", ".join("%s/%s" % (j["project"], j["name"]) for j in js)
+
+
+def job_note(job_id, text):
+    """A line from rq in a job's log, which its watchers print."""
+    try:
+        with open(os.path.join(LOGS, job_id + ".log"), "a") as f:
+            f.write("[rq %s] %s\n" % (time.strftime("%H:%M:%S"), text))
+    except OSError:
+        pass
+
+
+def group_cpu(pgid):
+    """The CPU cores a process group keeps busy now (ps %cpu summed, 100 a core)."""
+    try:
+        out = subprocess.run(["ps", "-g", str(pgid), "-o", "%cpu="], capture_output=True, text=True).stdout
+    except OSError:
+        return 0.0
+    return sum(float(x) for x in out.split() if re.fullmatch(r"[\d.]+", x)) / 100
+
+
+def mem_over(job):
+    """A running job's resident memory, if it is past MEM_OVER of its --mem, else None."""
+    if not job.get("mem") or not job.get("pgid") or job["status"] != "running":
+        return None
+    rss = group_rss(job["pgid"])
+    return rss if rss > job["mem"] * MEM_OVER else None
+
+
+def beside_blocker(running, job):
+    """Why the job can't start beside the main queue's jobs running now (rq run --cores), or None if it can."""
+    if job.get("exclusive"):
+        return "exclusive %s waits for %s to end" % (job["id"], names_of(running))
+    if not job.get("cores") or not job.get("mem"):
+        return "%s declared no --cores and --mem, so it takes the whole machine: it waits for %s to end" % (
+            job["id"], names_of(running))
+    whole = [j for j in running if not j.get("cores") or not j.get("mem") or j.get("exclusive")]
+    if whole:
+        return "%s waits: %s holds the whole machine (no --cores and --mem)" % (job["id"], names_of(whole))
+    used = sum(j["cores"] for j in running)
+    if used + job["cores"] > CORES_BUDGET:
+        return "%s waits for cores: it needs %d, %s declared %d of %d" % (
+            job["id"], job["cores"], names_of(running), used, CORES_BUDGET)
+    if job.get("gpu") and any(j.get("gpu") for j in running):
+        return "%s waits for the GPU: %s uses it" % (job["id"], names_of([j for j in running if j.get("gpu")]))
+    over = [j for j in running if j.get("cores_over")]
+    if over:
+        return "%s waits: %s keeps more cores busy than it declared" % (job["id"], names_of(over))
+    memo = [j for j in running if mem_over(j)]
+    if memo:
+        return "%s waits: %s holds more memory than its --mem" % (job["id"], names_of(memo))
+    if any(j.get("mem_paused") for j in running):
+        return "%s waits: memory ran short and rq paused %s" % (
+            job["id"], names_of([j for j in running if j.get("mem_paused")]))
+    return None
+
+
+def dispatch_beside(state, jobs, gate):
+    """The beside turn: while every main job running declared --cores and --mem, the next one in line that did too
+    starts beside them if beside_blocker finds nothing and its memory fits (mem_waits). Strictly in queue order: a
+    job first in line that can't start beside keeps everything behind it waiting, as on the main turn."""
+    running = main_running(jobs)
+    path = next((p for p in GRANTS_BESIDE if not granted(p)), None)
+    if not running or not path:
+        return
+    queued = queue_order([j for j in jobs.values() if j["status"] == "queued" and not side(j) and waits(j)
+                          and not on_hold(j)])
+    if not queued or any(not w.get("low") for w in state.get("warnings") or []) \
+            or time.time() - state.get("outside_seen", 0) < QUIET_WINDOW:
+        return
+    job = queued[0]
+    if jobs_running(jobs) >= JOBS_MAX:
+        state["beside"] = "%s waits for a light job or still to end (%d jobs at a time)" % (job["id"], JOBS_MAX)
+        return
+    why = beside_blocker(running, job)
+    if why:
+        if job.get("cores"):
+            state["beside"] = why
+        return
+    short = mem_waits(gate, job)
+    if short:
+        state["beside"] = short
+        mem_took(gate, job)
+        return
+    new = update_job(job["id"], only_if=lambda j: j["status"] == "queued" and not has_flag(j["id"], "cancel"),
+                     status="granted", granted=time.time(), beside=True)
+    if not new:
+        return
+    give_turn(path, job["id"])
+    jobs[job["id"]] = new
+    mem_took(gate, job)
+    write_json(ORDER, [i for i in (read_json(ORDER, []) or []) if i != job["id"]])
+    state["beside"] = "granted %s beside %s" % (job["id"], names_of(running))
+
+
+_cpu_seen = {}  # job id -> {"at", "cores", "over_since"}
+
+
+def cores_watch(jobs, state):
+    """Every 10 s: the cores each main job with --cores keeps busy. One past its declaration by CORES_OVER for
+    CORES_OVER_FOR gets cores_over (no job starts beside it until it ends) and a line in its log."""
+    now = time.time()
+    for jid in [i for i in _cpu_seen if (jobs.get(i) or {}).get("status") != "running"]:
+        _cpu_seen.pop(jid)
+    for j in main_running(jobs):
+        if not j.get("cores") or j["status"] != "running" or not j.get("pgid") or has_flag(j["id"], "paused"):
+            continue
+        seen = _cpu_seen.setdefault(j["id"], {"at": 0, "cores": None, "over_since": None})
+        if now - seen["at"] < 10:
+            continue
+        seen["at"], seen["cores"] = now, round(group_cpu(j["pgid"]), 1)
+        if seen["cores"] <= j["cores"] + CORES_OVER:
+            seen["over_since"] = None
+            continue
+        seen["over_since"] = seen["over_since"] or now
+        if now - seen["over_since"] >= CORES_OVER_FOR and not j.get("cores_over"):
+            new = update_job(j["id"], only_if=lambda r: r["status"] == "running", cores_over=round(now, 1),
+                             cores_seen=seen["cores"])
+            if new:
+                jobs[j["id"]] = new
+                job_note(j["id"], "it keeps %.1f cores busy, more than its --cores %d, for %s: no job starts beside "
+                         "it until it ends. Declare its real cores next time" % (
+                             seen["cores"], j["cores"], fmt_duration(now - seen["over_since"])))
+    state["cpu"] = {k: v["cores"] for k, v in _cpu_seen.items() if v["cores"] is not None}
+
+
+def pause_for_memory(job, pause):
+    """SIGSTOP (or SIGCONT) to a main job's processes for mem_guard, with its paused flag and stopped interval, as
+    rq pause does. Returns the new record, or None."""
+    now = time.time()
+    with jobs_lock():
+        job = load_job(job["id"])
+        if not job or job["status"] != "running" or bool(job.get("mem_paused")) == pause:
+            return None
+        if pause and has_flag(job["id"], "paused"):  # (rq pause paused it already)
+            return None
+        group = job_group(job)
+        try:
+            sent = bool(group) and signal_group(group, signal.SIGSTOP if pause else signal.SIGCONT)
+        except PermissionError:
+            sent = False
+        if not sent:
+            return update_job(job["id"], mem_paused=None) if not pause else None
+        set_flag(job["id"], "paused", pause)
+        return update_job(job["id"], stopped=lambda j: (open_stop if pause else close_stop)(j, now),
+                          mem_paused=round(now, 1) if pause else None)
+
+
+def mem_guard(jobs, gate, state):
+    """The last resort for jobs side by side: below MEM_STOP available, pause the main job furthest past its --mem
+    (else the newest beside) so nothing grows further; continue it once MEM_MARGIN is available again, or once it
+    runs alone. A paused job keeps its memory: the guard against running out is the declared --mem (mem_waits)."""
+    if not gate:
+        return
+    running = main_running(jobs)
+    for j in [j for j in jobs.values() if j.get("mem_paused") and j["status"] == "running"]:
+        if gate["avail"] >= MEM_MARGIN or len(running) < 2:
+            new = pause_for_memory(j, False)
+            if new:
+                jobs[j["id"]] = new
+                job_note(j["id"], "continued: %.0f GiB of memory available again" % (gate["avail"] / 2**30))
+    if len(running) < 2 or gate["avail"] >= MEM_STOP or any(j.get("mem_paused") for j in running):
+        return
+    cands = [j for j in running if not has_flag(j["id"], "paused")]
+    over = sorted(((mem_over(j) or 0) / j["mem"], j["id"]) for j in cands if j.get("mem"))
+    target = jobs[over[-1][1]] if over and over[-1][0] > MEM_OVER else max(
+        [j for j in cands if j.get("beside")] or cands, key=lambda j: j.get("granted") or 0, default=None)
+    if not target:
+        return
+    new = pause_for_memory(target, True)
+    if new:
+        jobs[target["id"]] = new
+        text = ("paused by rq: only %.0f GiB of memory left with %s side by side; it continues once %.0f GiB are "
+                "available again (a paused job keeps its memory)" % (
+                    gate["avail"] / 2**30, names_of(running), MEM_MARGIN / 2**30))
+        job_note(target["id"], text)
+        state["mem_note"] = "%s %s" % (target["id"], text)
+
+
 def dispatch_once(state):
     jobs = {j["id"]: j for j in all_jobs()}
     if TEST_DISPATCH_DELAY:  # tests: the records read above go stale while their owners write
@@ -2380,6 +2598,9 @@ def dispatch_once(state):
         gate = mem_gate(jobs)
         state["mem"] = gate
         state.pop("mem_note", None)
+        state.pop("beside", None)
+        cores_watch(jobs, state)
+        mem_guard(jobs, gate, state)
         dispatch_main(state, jobs, gate)  # (first: a job it grants the main turn leaves the light queue one turn)
         hold = bool(exclusive_hold(jobs))
         for kind in SIDE:
@@ -2394,6 +2615,10 @@ def video_projects(jobs):
 
 
 def dispatch_main(state, jobs, gate=None):
+    for path in GRANTS_BESIDE:  # a beside turn whose job ended
+        turn = granted(path)
+        if turn and (not jobs.get(turn) or jobs[turn]["status"] in TERMINAL):
+            remove_turn(path, turn)
     video = video_projects(jobs)
     ours = [j for j in jobs.values() if j["status"] == "running" or (j["status"] == "queued" and j.get("pgid"))]
     grant = granted()
@@ -2419,6 +2644,7 @@ def dispatch_main(state, jobs, gate=None):
     if grant:
         state["warnings"] = strays(ours, video)
         state["note"] = note or "running %s" % grant
+        dispatch_beside(state, jobs, gate)
         return
     back = [j for j in yielded_jobs(jobs) if has_flag(j["id"], "takeback")]
     if back:  # rq resume of a job rq pause --yield paused: it takes the main turn back first, ahead of the queue
@@ -2426,6 +2652,10 @@ def dispatch_main(state, jobs, gate=None):
         state["warnings"] = strays(ours, video)
         if jobs_running(jobs) >= JOBS_MAX:
             state["note"] = "%s waits for a light job or still to end to take its turn back" % job["id"]
+            return
+        if main_running(jobs) and job.get("exclusive"):
+            state["note"] = "exclusive %s waits for %s to end to take its turn back" % (job["id"], ", ".join(
+                "%s/%s" % (j["project"], j["name"]) for j in main_running(jobs)))
             return
         side_now = side_running(jobs) if job.get("exclusive") else []
         if side_now:
@@ -2445,7 +2675,9 @@ def dispatch_main(state, jobs, gate=None):
     if not queued:
         if found:
             state["outside_seen"] = time.time()
-        state["note"] = "idle" + (" (outside the queue: %s)" % describe(found) if found else "")
+        now_on = main_running(jobs)
+        state["note"] = ("running %s (beside)" % ", ".join(j["id"] for j in now_on) if now_on else "idle") + (
+            " (outside the queue: %s)" % describe(found) if found else "")
         return
     if found:
         state["outside_seen"] = time.time()
@@ -2465,6 +2697,11 @@ def dispatch_main(state, jobs, gate=None):
             state["note"] = "exclusive %s waits for %s to end" % (job["id"], ", ".join(
                 "%s/%s" % (j["project"], j["name"]) for j in side_now))
             return
+    beside = main_running(jobs)  # (jobs on the beside turn, with nobody on the main turn)
+    why = beside_blocker(beside, job) if beside else None
+    if why:  # it keeps its place, and nothing behind it starts beside (see dispatch_beside)
+        state["note"] = why
+        return
     short = mem_waits(gate, job)
     if short:  # it keeps its place; nothing behind it passes it for this, and the light jobs and stills that start
         state["note"] = short  # meanwhile leave it its memory, so it isn't kept waiting for ever
@@ -3293,6 +3530,23 @@ def cmd_run(args):
         return EXIT_USAGE
     full_render = bool(getattr(args, "full_render", False))
     exclusive = bool(getattr(args, "exclusive", False)) or full_render
+    cores = getattr(args, "cores", None)
+    if cores is not None and not (1 <= cores <= (os.cpu_count() or 1)):
+        print("rq: --cores takes a whole number from 1 to %d. Nothing was queued." % (os.cpu_count() or 1),
+              file=sys.stderr)
+        return EXIT_USAGE
+    if cores and not mem:
+        print("rq: --cores needs --mem too (e.g. --cores 1 --mem 8G, its measured peak): jobs side by side must not "
+              "run the Mac out of memory. Nothing was queued.", file=sys.stderr)
+        return EXIT_USAGE
+    if cores and exclusive:
+        print("rq: --cores is for jobs that share the machine; an exclusive job (--exclusive, --full-render) runs "
+              "alone. Nothing was queued.", file=sys.stderr)
+        return EXIT_USAGE
+    if getattr(args, "gpu", False) and not cores:
+        print("rq: --gpu goes with --cores (a job without --cores holds the whole machine anyway). Nothing was "
+              "queued.", file=sys.stderr)
+        return EXIT_USAGE
     estimate = parse_duration(args.estimate)
     if args.estimate and not estimate:
         print("rq: --estimate takes a duration like 45m or 2h30m. Nothing was queued.", file=sys.stderr)
@@ -3375,6 +3629,10 @@ def cmd_run(args):
         job["overrun_rule"] = 1  # the deadline applies (jobs from before the rule have none)
     if full_render:
         job["full_render"] = True
+    if cores:
+        job["cores"] = cores
+        if getattr(args, "gpu", False):
+            job["gpu"] = True
     if why:
         job["why"] = why
     try:
@@ -4629,6 +4887,14 @@ def cmd_status(args):
             r["id"], r["project"], r["name"], fmt_duration(r["elapsed"]), fmt_duration(r["expected"]),
             "OVER its estimate by %s, so the times below are too early" % fmt_duration(r["elapsed"] - r["expected"])
             if over else "done ~%s" % fmt_time(r["eta"]), "  PAUSED" if r["paused"] else "", seen(r)))
+    for j in snap.get("beside") or []:
+        over = j.get("expected") and j.get("elapsed") is not None and j["elapsed"] > j["expected"]
+        print("beside:   %s  %s/%s  %s elapsed, expected %s, %s; --cores %s%s, --mem %.0fG%s%s%s" % (
+            j["id"], j["project"], j["name"], fmt_duration(j["elapsed"]), fmt_duration(j["expected"]),
+            "OVER its estimate by %s" % fmt_duration(j["elapsed"] - j["expected"]) if over
+            else "done ~%s" % fmt_time(j["eta"]), j.get("cores"), " (%.1f busy)" % j["cores_now"]
+            if j.get("cores_now") is not None else "", (j.get("mem") or 0) / 2**30, " gpu" if j.get("gpu") else "",
+            "  PAUSED for memory" if j.get("mem_paused") else "  PAUSED" if j.get("paused") else "", seen(j)))
     for j in snap.get("yielded") or []:
         print("\npaused:   %s  %s/%s  %s run of %s, its turn given to the queue: %s%s" % (
             j["id"], j["project"], j["name"], fmt_duration(j.get("ran")), fmt_duration(j.get("expected")),
@@ -4935,6 +5201,11 @@ def main():
                            help="run alone on the machine, for measurements (timing, GPU load) and full renders: it "
                                 "starts once no light job or still runs, and none starts beside it until it ends "
                                 "(needs --estimate)")
+            r.add_argument("--cores", metavar="N", type=int,
+                           help="the most CPU cores the job keeps busy (needs --mem). Jobs that declared both run "
+                                "side by side while their cores fit; one that declared nothing holds the whole machine")
+            r.add_argument("--gpu", action="store_true",
+                           help="with --cores: the job loads the GPU, so no other --gpu job runs beside it")
         r.add_argument("command", nargs=argparse.REMAINDER)
     w = sub.add_parser("wait", help="watch jobs again: their output from here, then their exit code (never cancels); "
                                     "with several IDs, all count as watched at once")
