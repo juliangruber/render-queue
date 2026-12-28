@@ -123,7 +123,7 @@ the CLAUDE.md that imports this file names both. When the queue session says the
 - A main queue job that keeps only a few cores busy (a serial suite, a single-threaded proof) declares them:
   `rq run --cores 1 --mem 8G ...`, its busiest cores and its measured memory peak (both are needed). It then runs
   beside the next job in line that declared both, while their cores fit in 16 and their memory in what is available
-  (the user's rule, 2026-12-29). Add `--gpu` if it loads the GPU. A job without `--cores` holds the whole machine, as
+  (the user's rule, 2026-12-29). Add `--gpu` if it loads the GPU: a second `--gpu` job starts beside one only while the GPU is under 50% busy. A job without `--cores` holds the whole machine, as
   before. Declare honestly: a job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than its
   `--mem`, stops others from starting beside it, and below 5 GiB available rq pauses it. Timing measurements stay
   `--exclusive`.

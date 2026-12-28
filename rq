@@ -156,6 +156,10 @@ CORES_BUDGET = int(os.environ.get("RQ_CORES") or max(1, (os.cpu_count() or 2) - 
 CORES_OVER, CORES_OVER_FOR = 2, int(os.environ.get("RQ_CORES_OVER_FOR", 600))  # cores past its declaration, how long
 MEM_OVER = 1.1  # RSS past this share of a job's --mem counts as using more than it declared
 MEM_STOP = MEM_MARGIN / 2
+# two --gpu jobs side by side only while the GPU's 10 s average stays below this (%) (the user's go, 2026-12-29: "let's
+# try it, and adjust if it leads to failures")
+GPU_SHARE_BELOW = int(os.environ.get("RQ_GPU_SHARE_BELOW", 50))
+_gpu_now = {"util": None}
 # Over-time jobs (the user's rule, 2026-12-28, in place of his manual reviews): a main queue job needs --estimate, and
 # one over WHY_OVER also a reason (--why). A running job that passes its estimate by its margin (half its estimate,
 # at least OVER_MIN, at most OVER_MAX) gets a deadline: its watcher wakes its session (exit EXIT_OVERRUN), and with no
@@ -2452,7 +2456,11 @@ def beside_blocker(running, job):
         return "%s waits for cores: it needs %d, %s declared %d of %d" % (
             job["id"], job["cores"], names_of(running), used, CORES_BUDGET)
     if job.get("gpu") and any(j.get("gpu") for j in running):
-        return "%s waits for the GPU: %s uses it" % (job["id"], names_of([j for j in running if j.get("gpu")]))
+        util = _gpu_now["util"]
+        if util is None or util >= GPU_SHARE_BELOW:
+            return "%s waits for the GPU: %s uses it (%s busy; a second GPU job starts below %d%%)" % (
+                job["id"], names_of([j for j in running if j.get("gpu")]),
+                "?" if util is None else "%d%%" % util, GPU_SHARE_BELOW)
     over = [j for j in running if j.get("cores_over")]
     if over:
         return "%s waits: %s keeps more cores busy than it declared" % (job["id"], names_of(over))
@@ -2602,6 +2610,7 @@ def dispatch_once(state):
         state["mem"] = gate
         state.pop("mem_note", None)
         state.pop("beside", None)
+        _gpu_now["util"] = (state.get("gpu") or {}).get("util")
         cores_watch(jobs, state)
         mem_guard(jobs, gate, state)
         dispatch_main(state, jobs, gate)  # (first: a job it grants the main turn leaves the light queue one turn)

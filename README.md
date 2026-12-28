@@ -202,8 +202,8 @@ prompt, it tells the session which of its jobs no task watches and which results
 - **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):
   - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
     every main job running declared both, the next job in line that declared both starts beside them, on the
-    beside turn, if their cores add up to at most 16 (the machine's 18 less 2 for the sessions), at most one of them
-    declared `--gpu`, and its memory fits with the 10 GiB margin. With the 3 jobs at a time, two main jobs run at
+    beside turn, if their cores add up to at most 16 (the machine's 18 less 2 for the sessions), two declare `--gpu` only while the
+    GPU is under 50% busy (10 s average; the user's go, 12-29, to be adjusted if it leads to failures), and its memory fits with the 10 GiB margin. With the 3 jobs at a time, two main jobs run at
     most, so the light queue keeps a turn.
   - A job that declared nothing holds the whole machine, as before: nothing starts beside it, and it waits for the
     jobs side by side to end. Strictly in queue order: nothing behind it passes it. Exclusive jobs and full renders
