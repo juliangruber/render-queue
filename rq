@@ -512,7 +512,10 @@ def mem_gate(jobs):
     for j in jobs.values():
         if j.get("mem") and j["status"] in ("granted", "running"):
             coming += max(0, j["mem"] - (group_rss(j["pgid"]) if j.get("pgid") else 0))
-    return {"avail": avail, "coming": coming, "left": avail - coming}
+    if not _memsize:
+        _memsize.append(int(sysctl("hw.memsize") or 0))
+    return {"avail": avail, "coming": coming, "left": avail - coming, "total": _memsize[0] or None,
+            "margin": MEM_MARGIN}
 
 
 def mem_waits(gate, job):
@@ -1113,9 +1116,10 @@ def snapshot():
         t = max(current["eta"], now) if current["eta"] else None
         known = t or now
     besides = [j for j in jobs if j["id"] in {granted(p) for p in GRANTS_BESIDE} and j["status"] not in TERMINAL]
-    cpu = d.get("cpu") or {}
-    for job in besides + ([current] if current else []):
+    cpu, rss = d.get("cpu") or {}, d.get("rss") or {}
+    for job in besides + ([current] if current else []) + light + still:
         job["cores_now"] = cpu.get(job["id"])
+        job["rss_now"] = rss.get(job["id"])
     for job in besides:  # (rq run --cores: beside the main turn's job)
         exp = expected_duration(job, history)
         job["expected"] = exp
@@ -2522,13 +2526,15 @@ def cores_watch(jobs, state):
     now = time.time()
     for jid in [i for i in _cpu_seen if (jobs.get(i) or {}).get("status") != "running"]:
         _cpu_seen.pop(jid)
-    for j in main_running(jobs):
-        if not j.get("cores") or j["status"] != "running" or not j.get("pgid") or has_flag(j["id"], "paused"):
+    for j in main_running(jobs) + side_running(jobs):  # (every running job: the page shows use against declared)
+        if j["status"] != "running" or not j.get("pgid"):
             continue
-        seen = _cpu_seen.setdefault(j["id"], {"at": 0, "cores": None, "over_since": None})
+        seen = _cpu_seen.setdefault(j["id"], {"at": 0, "cores": None, "over_since": None, "rss": None})
         if now - seen["at"] < 10:
             continue
-        seen["at"], seen["cores"] = now, round(group_cpu(j["pgid"]), 1)
+        seen["at"], seen["cores"], seen["rss"] = now, round(group_cpu(j["pgid"]), 1), group_rss(j["pgid"])
+        if not j.get("cores") or has_flag(j["id"], "paused"):
+            continue
         if seen["cores"] <= j["cores"] + CORES_OVER:
             seen["over_since"] = None
             continue
@@ -2542,6 +2548,16 @@ def cores_watch(jobs, state):
                          "it until it ends. Declare its real cores next time" % (
                              seen["cores"], j["cores"], fmt_duration(now - seen["over_since"])))
     state["cpu"] = {k: v["cores"] for k, v in _cpu_seen.items() if v["cores"] is not None}
+    state["rss"] = {k: v["rss"] for k, v in _cpu_seen.items() if v.get("rss") is not None}
+    # what the running jobs declared against what they use: a job without --cores counts as the whole machine
+    run = [j for j in main_running(jobs) + side_running(jobs) if j["status"] in ("granted", "running")]
+    state["declared"] = {
+        "jobs": len(run), "whole": [j["id"] for j in main_running(jobs) if not j.get("cores")],
+        "cores": sum(j.get("cores") or 0 for j in run), "cores_now": round(sum(state["cpu"].get(j["id"]) or 0
+                                                                                for j in run), 1),
+        "mem": sum(j.get("mem") or 0 for j in run), "rss": sum(state["rss"].get(j["id"]) or 0 for j in run),
+        "mem_jobs": sum(1 for j in run if j.get("mem")),
+        "rss_undeclared": sum(state["rss"].get(j["id"]) or 0 for j in run if not j.get("mem"))}
 
 
 def pause_for_memory(job, pause):
