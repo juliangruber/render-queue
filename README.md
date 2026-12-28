@@ -199,6 +199,12 @@ prompt, it tells the session which of its jobs no task watches and which results
 - `--estimate` (e.g. `45m`, `2h30m`) feeds the status page's times and the job's deadline; `rq run` needs it (since
   2026-12-28), `rq estimate ID 90m` corrects it later. For light jobs and stills without it, the median of earlier
   successful runs with the same project and name is used.
+- **Progress** (the user's wish, 2026-12-29): a job reports how far it is by writing `37/120 part q7` (or `31% part
+  q7`, or `0.31`) into the file `$RQ_PROGRESS`, which rq sets for every job, or with `rq progress 37/120 "part q7"`
+  from a shell script (it reads `$RQ_JOB_ID`; `--id ID` from outside). The page draws the job's bar from it (the
+  thin line is its time against its estimate) and `rq status` shows it. From 10% done on, the job's end and the
+  queue's times behind it are forecast from its progress (its running time over the share done) instead of its
+  estimate; a report older than 30 min shows as stale and isn't used.
 - **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):
   - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
     every main job running declared both, the next job in line that declared both starts beside them, on the
@@ -336,6 +342,7 @@ rq hold ID [--free 30G]      (a queued job keeps its place but doesn't start: un
                              that much disk space is free; the jobs behind it go first)
 rq run --mem 40G ...         (the job's memory peak, GiB: it starts only while that plus 10 GiB are available)
 rq run --cores 1 --mem 8G [--gpu] ...   (the cores it keeps busy: it may run beside other jobs that declared theirs)
+rq progress 37/120 [NOTE]    (from inside a job: how far it is; or write that line into $RQ_PROGRESS)
 rq declare ID --cores 1 --mem 8G [--gpu]   (the same for a job already queued or running; a queued one's older
                              rq supervisor is woken to wait with this rq, so it can take the beside turn)
 rq disk [PROJECT]            (free space, what each project's files take, private and apparent, the change in 24 h,

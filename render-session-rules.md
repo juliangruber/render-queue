@@ -120,6 +120,10 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   (the user's rule, 2026-12-27: on 2026-12-21 the Mac ran out with jobs paused beside a big one, stopped answering its
   watchdog and restarted, and every running job was lost). A paused job keeps its memory. `rq status` shows the
   memory available and any job waiting for it.
+- Every job reports its progress, so the page shows a real bar and forecasts from it: write `DONE/TOTAL note` (e.g.
+  `37/120 frame 37` or `3/8 part q22`) into `$RQ_PROGRESS` whenever a unit of work ends, or run
+  `rq progress 37/120 "frame 37"` from a shell script. Count what actually takes the time (frames, suite parts
+  weighted by their usual times), so that 50% means half the running time.
 - A main queue job that keeps only a few cores busy (a serial suite, a single-threaded proof) declares them:
   `rq run --cores 1 --mem 8G ...`, its busiest cores and its measured memory peak (both are needed). It then runs
   beside the next job in line that declared both, while their cores fit in 16 and their memory in what is available

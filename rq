@@ -134,6 +134,11 @@ GRANTS_BESIDE = [os.path.join(STATE, "grant-beside")]  # one: JOBS_MAX leaves th
 JOBS_MAX = 3  # jobs at a time in all queues together, borrowed turns included (the user's rule, 2026-11-22)
 turn_paths = lambda kind: SLOTS.get(kind, [GRANT] + GRANTS_BESIDE)
 ORDER = os.path.join(STATE, "order.json")
+# a job's own progress (the user's wish, 2026-12-29): the job writes "37/120 part q7" or "31% part q7" into
+# $RQ_PROGRESS (rq progress does it for shell scripts); the page draws it and forecasts the job's end from it
+PROGRESS = os.path.join(STATE, "progress")
+PROGRESS_FORECAST = 0.1  # from this share done on, the job's end is forecast from its progress, not its estimate
+PROGRESS_STALE = 1800  # a report this old is shown as stale and not used for the forecast
 OVERRUNS = os.path.join(STATE, "overruns.jsonl")  # one JSON line per reason, overrun, extension and cancel
 KEEP_RULES = os.path.join(STATE, "keep.json")  # rq keep --match: [{match, until, added}]
 DISPATCHER = os.path.join(STATE, "dispatcher.json")
@@ -186,7 +191,7 @@ TEST_DISPATCH_DELAY = float(os.environ.get("RQ_TEST_DISPATCH_DELAY") or 0)  # te
 # ---------- files ----------
 
 def setup():
-    for d in (JOBS, OLD, LOGS, FLAGS, OWNERS, WATCH):
+    for d in (JOBS, OLD, LOGS, FLAGS, OWNERS, WATCH, PROGRESS):
         os.makedirs(d, exist_ok=True)
 
 
@@ -1113,6 +1118,10 @@ def snapshot():
         if current.get("stopped") and not current.get("resumed"):  # rq pause (--yield): its running time only
             current["elapsed"] = run_time(current, now) or 0
             current["eta"] = now + max(0, exp - current["elapsed"]) if exp else None
+        current["progress"] = read_progress(current, now)
+        pe = progress_eta(current, now)
+        if pe:
+            current["eta_estimate"], current["eta"], current["eta_from"] = current["eta"], pe, "progress"
         t = max(current["eta"], now) if current["eta"] else None
         known = t or now
     besides = [j for j in jobs if j["id"] in {granted(p) for p in GRANTS_BESIDE} and j["status"] not in TERMINAL]
@@ -1126,6 +1135,11 @@ def snapshot():
         job["elapsed"] = run_time(job, now) or 0 if job.get("started") else 0
         job["paused"] = has_flag(job["id"], "paused")
         job["eta"] = now + max(0, exp - job["elapsed"]) if exp else None
+    for job in besides + light + still:
+        job["progress"] = read_progress(job, now)
+        pe = progress_eta(job, now)
+        if pe:
+            job["eta_estimate"], job["eta"], job["eta_from"] = job.get("eta"), pe, "progress"
     for job in queued:
         exp = expected_duration(job, history)
         job["expected"] = exp
@@ -1171,6 +1185,56 @@ def snapshot():
 PRIVATE = ("submitter", "argv", "command", "cwd", "owner", "outputs", "artifacts")  # session ids, task output
 # paths, the command line and its folder (which usually name the outputs' absolute paths), the paths of its outputs
 # (and what an older rq guessed it produced): not for the page
+
+
+def progress_path(job_id):
+    return os.path.join(PROGRESS, job_id + ".txt")
+
+
+def parse_progress(text):
+    """ "37/120 part q7", "31% part q7" or "0.31": {done, total, frac, note}, or None."""
+    m = re.match(r"\s*(?:(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*%|(0?\.\d+|1(?:\.0+)?|0))(?:\s+(.*))?$",
+                 (text or "").strip().splitlines()[-1] if (text or "").strip() else "", re.S)
+    if not m:
+        return None
+    if m.group(1):
+        done, total = float(m.group(1)), float(m.group(2))
+        if total <= 0:
+            return None
+        frac = done / total
+    else:
+        done = total = None
+        frac = float(m.group(3)) / 100 if m.group(3) else float(m.group(4))
+    out = {"frac": round(max(0.0, min(1.0, frac)), 4), "note": (m.group(5) or "").strip()[:160] or None}
+    if done is not None:
+        out.update(done=int(done) if done == int(done) else done, total=int(total) if total == int(total) else total)
+    return out
+
+
+def read_progress(job, now):
+    """The job's last progress report, if written since it started: {frac, done, total, note, at, stale}."""
+    path = progress_path(job["id"])
+    try:
+        st = os.stat(path)
+        if job.get("started") and st.st_mtime < job["started"] - 1:
+            return None
+        with open(path) as f:
+            p = parse_progress(f.read(4096))
+    except (OSError, ValueError):
+        return None
+    if p:
+        p["at"] = st.st_mtime
+        p["stale"] = now - st.st_mtime > PROGRESS_STALE
+    return p
+
+
+def progress_eta(job, now):
+    """The job's end forecast from its progress (its running time so far over the share done), or None."""
+    p = job.get("progress")
+    ran = run_time(job, now) if job.get("started") else None
+    if not p or p["stale"] or not ran or p["frac"] < PROGRESS_FORECAST:
+        return None
+    return now + ran * (1 - p["frac"]) / p["frac"]
 
 
 def public(job):
@@ -3064,6 +3128,34 @@ def overrun_sweep(jobs):
                 log_overrun("cancel", new, run=round(rt), deadline=dl)
 
 
+def progress_words(p):
+    if not p:
+        return ""
+    return "; %s%s%s%s" % ("%s/%s, " % (p["done"], p["total"]) if p.get("done") is not None else "",
+                            "%d%% done" % round(100 * p["frac"]), " (%s)" % p["note"] if p.get("note") else "",
+                            ", last report %s" % fmt_time(p["at"]) if p.get("stale") else "")
+
+
+def cmd_progress(args):
+    """rq progress 37/120 [NOTE...] (or 31%): the running job's progress, from inside it ($RQ_JOB_ID; --id ID from
+    outside). Writes $RQ_PROGRESS, which a job may also write itself."""
+    job_id = args.id or os.environ.get("RQ_JOB_ID")
+    if not job_id:
+        print("rq: rq progress runs inside an rq job ($RQ_JOB_ID), or give --id ID", file=sys.stderr)
+        return EXIT_USAGE
+    text = " ".join([args.value] + (args.note or []))
+    if not parse_progress(text):
+        print("rq: rq progress takes DONE/TOTAL (37/120), a percentage (31%%) or a share (0.31), then an optional "
+              "note: %r" % text, file=sys.stderr)
+        return EXIT_USAGE
+    os.makedirs(PROGRESS, exist_ok=True)
+    path = progress_path(job_id)
+    with open(path + ".tmp", "w") as f:
+        f.write(text + "\n")
+    os.replace(path + ".tmp", path)
+    return 0
+
+
 def cmd_declare(args):
     """rq declare ID --cores N --mem SIZE [--gpu]: a queued or running main job's cores and memory, after the fact
     (for jobs submitted before rq run --cores). A queued job whose rq supervisor waits with older rq code is woken to
@@ -4343,7 +4435,7 @@ class Supervisor:
         try:  # its own process group, stdin /dev/null, output into the log, no fd of rq's (the owner lock!)
             self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                          start_new_session=True, close_fds=True,
-                                         env=dict(os.environ, RQ_JOB_ID=self.id))
+                                         env=dict(os.environ, RQ_JOB_ID=self.id, RQ_PROGRESS=progress_path(self.id)))
         except OSError as e:
             self.finish("failed", exit=127, reason="could not start the command: %s" % (e.strerror or e))
             return
@@ -4506,6 +4598,10 @@ class Supervisor:
         say(text)
         self.note_watchers(final=text)
         clear_flags(self.id)
+        try:  # (its progress ended with it)
+            os.remove(progress_path(self.id))
+        except OSError:
+            pass
         if self.caffeinate:
             try:
                 self.caffeinate.wait(timeout=2)
@@ -4944,16 +5040,20 @@ def cmd_status(args):
     r = snap["running"]
     if r:
         over = r["expected"] and r["elapsed"] is not None and r["elapsed"] > r["expected"]
-        print("\nrunning:  %s  %s/%s  %s elapsed, expected %s, %s%s%s" % (
+        by_progress = r.get("eta_from") == "progress"
+        print("\nrunning:  %s  %s/%s  %s elapsed, expected %s, %s%s%s%s" % (
             r["id"], r["project"], r["name"], fmt_duration(r["elapsed"]), fmt_duration(r["expected"]),
+            "done ~%s by its progress" % fmt_time(r["eta"]) if by_progress else
             "OVER its estimate by %s, so the times below are too early" % fmt_duration(r["elapsed"] - r["expected"])
-            if over else "done ~%s" % fmt_time(r["eta"]), "  PAUSED" if r["paused"] else "", seen(r)))
+            if over else "done ~%s" % fmt_time(r["eta"]), progress_words(r.get("progress")),
+            "  PAUSED" if r["paused"] else "", seen(r)))
     for j in snap.get("beside") or []:
         over = j.get("expected") and j.get("elapsed") is not None and j["elapsed"] > j["expected"]
-        print("beside:   %s  %s/%s  %s elapsed, expected %s, %s; --cores %s%s, --mem %.0fG%s%s%s" % (
+        print("beside:   %s  %s/%s  %s elapsed, expected %s, %s%s; --cores %s%s, --mem %.0fG%s%s%s" % (
             j["id"], j["project"], j["name"], fmt_duration(j["elapsed"]), fmt_duration(j["expected"]),
+            "done ~%s by its progress" % fmt_time(j["eta"]) if j.get("eta_from") == "progress" else
             "OVER its estimate by %s" % fmt_duration(j["elapsed"] - j["expected"]) if over
-            else "done ~%s" % fmt_time(j["eta"]), j.get("cores"), " (%.1f busy)" % j["cores_now"]
+            else "done ~%s" % fmt_time(j["eta"]), progress_words(j.get("progress")), j.get("cores"), " (%.1f busy)" % j["cores_now"]
             if j.get("cores_now") is not None else "", (j.get("mem") or 0) / 2**30, " gpu" if j.get("gpu") else "",
             "  PAUSED for memory" if j.get("mem_paused") else "  PAUSED" if j.get("paused") else "", seen(j)))
     for j in snap.get("yielded") or []:
@@ -4971,8 +5071,9 @@ def cmd_status(args):
         print("%skeep:     light jobs and stills matching %s run past the cap until %s" % ("" if i else "\n", r["match"],
                                                                                          fmt_time(r["until"])))
     for i, j in enumerate(snap["light"]):  # (two while the main queue runs nothing)
-        print("%slight:    %s  %s/%s  %s elapsed%s" % ("" if i else "\n", j["id"], j["project"], j["name"],
-                                                     fmt_duration(j["elapsed"]), seen(j)))
+        print("%slight:    %s  %s/%s  %s elapsed%s%s" % ("" if i else "\n", j["id"], j["project"], j["name"],
+                                                       fmt_duration(j["elapsed"]), progress_words(j.get("progress")),
+                                                       seen(j)))
     if snap["light_queued"]:
         print("\nlight queue:")
         for i, j in enumerate(snap["light_queued"], 1):
@@ -5310,6 +5411,11 @@ def main():
     e.add_argument("id")
     e.add_argument("duration")
     e.add_argument("--why", help="needed to raise an estimate over 1h for a job that gave no reason")
+    pg = sub.add_parser("progress", help="from inside a job: how far it is, rq progress 37/120 \"part q7\" (or 31%%); "
+                                         "the page draws it and forecasts the job's end from it")
+    pg.add_argument("value")
+    pg.add_argument("note", nargs="*")
+    pg.add_argument("--id")
     dc = sub.add_parser("declare", help="a queued or running main job's cores and memory, after the fact: "
                                         "rq declare ID --cores 1 --mem 8G [--gpu]")
     dc.add_argument("id")
@@ -5343,10 +5449,11 @@ def main():
         sys.exit(cmd_run(args))
     if args.cmd in ("wait", "mine", "_supervise"):
         sys.exit({"wait": cmd_wait, "mine": cmd_mine, "_supervise": cmd_supervise}[args.cmd](args))
-    {"status": cmd_status, "cancel": cmd_cancel, "pause": cmd_pause,
+    code = {"status": cmd_status, "cancel": cmd_cancel, "pause": cmd_pause,
      "resume": lambda a: cmd_pause(a, False), "move": cmd_move, "keep": cmd_keep, "hold": cmd_hold, "disk": cmd_disk, "_diskscan": cmd_diskscan, "estimate": cmd_estimate,
-     "extend": cmd_extend, "declare": cmd_declare, "overruns": cmd_overruns, "estimates": cmd_estimates, "log": cmd_log, "daemon": cmd_daemon,
+     "extend": cmd_extend, "declare": cmd_declare, "progress": cmd_progress, "overruns": cmd_overruns, "estimates": cmd_estimates, "log": cmd_log, "daemon": cmd_daemon,
      "start": cmd_start}[args.cmd](args)
+    sys.exit(code if isinstance(code, int) else 0)  # (a command's own exit code: 64 for a refusal, say)
 
 
 if __name__ == "__main__":

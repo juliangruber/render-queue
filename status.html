@@ -41,6 +41,9 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: v
 .bar { height: 8px; background: var(--bar); border-radius: 4px; overflow: hidden; margin: 12px 0 6px; }
 .bar > div { height: 100%; background: var(--accent); transition: width .5s; }
 .bar.over > div { background: var(--warn); }
+.bar { position: relative; }
+.bar > .tmark { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--ink); opacity: .45; }
+.bar.stale > div:first-child { opacity: .45; }
 pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 12px 0 0;
   font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all;
   max-height: 260px; overflow: auto; }
@@ -381,22 +384,31 @@ async function refresh() {
   const held = x ? (x.running ? `${x.project}/${x.name} runs alone on the machine until it ends`
     : `${x.project}/${x.name} runs alone on the machine next${x.waits_for.length ? `, once ${x.waits_for.join(", ")} ended` : ""}`) : "";
   const heldNote = x ? `<div class="sub" style="margin:8px 0 0">No light job or still starts: ${esc(held)}.</div>` : "";
+  // the job's own progress (rq progress / $RQ_PROGRESS) when it reports one, else its time against its estimate
+  const progText = p => p ? `${p.done != null ? `${p.done}/${p.total} · ` : ""}${Math.round(100 * p.frac)}%${p.note ? " · " + esc(p.note) : ""}${p.stale ? ` · last report ${day(p.at)}` : ""}` : "";
+  const progBar = (r, timePct, over) => {
+    const p = r.progress;
+    if (!p) return `<div class="bar ${over ? "over" : ""}"><div style="width:${r.expected ? timePct : 100}%;${r.expected ? "" : "opacity:.25"}"></div></div>`;
+    return `<div class="bar${p.stale ? " stale" : ""}" title="its own progress${p.stale ? " (no report for a while)" : ""}; the line: its time against its estimate">
+      <div style="width:${100 * p.frac}%"></div>${r.expected ? `<div class="tmark" style="left:${Math.min(100, timePct)}%"></div>` : ""}</div>`;
+  };
   const heavyCard = r => {
     const pct = r.expected ? Math.min(100, 100 * r.elapsed / r.expected) : 0;
     const over = r.expected && r.elapsed > r.expected;
     return `<div class="card">
       <div class="row"><span class="proj">${esc(r.project)}</span><span class="name">${esc(r.name)}</span>${jobLogos(r)}
         ${r.paused ? '<span class="tag paused">paused</span>' : ""}${exTag(r)}${seenTags(r)}</div>
-      <div class="bar ${over ? "over" : ""}"><div style="width:${r.expected ? pct : 100}%;${r.expected ? "" : "opacity:.25"}"></div></div>
-      <div class="row sub"><span>started ${t(r.started)}</span><span>${dur(r.elapsed)} elapsed</span>
-        <span>expected ${dur(r.expected)}</span><span>${r.eta ? (over ? "overdue since " : "done ~") + day(r.eta) : "no estimate"}</span></div>
+      ${progBar(r, pct, over)}
+      <div class="row sub">${r.progress ? `<span><b>${progText(r.progress)}</b></span>` : ""}<span>started ${t(r.started)}</span><span>${dur(r.elapsed)} elapsed</span>
+        <span>expected ${dur(r.expected)}</span><span>${r.eta_from === "progress" ? `done ~${day(r.eta)} by its progress` : r.eta ? (over ? "overdue since " : "done ~") + day(r.eta) : "no estimate"}</span></div>
       ${programText(r)}</div>`;
   };
   // light work and stills run next to the queue's job: same section, annotated, without a progress bar
   const lightCard = j => `<div class="card" style="margin-top:8px">
       <div class="row"><span class="proj">${esc(j.project)}</span><span class="name">${esc(j.name)}</span>${jobLogos(j)}
         <span class="tag">${j.kind === "still" ? "still" : "light"}</span>${useTag(j)}${seenTags(j)}</div>
-      <div class="row sub" style="margin-top:6px"><span>started ${t(j.started || j.submitted)}</span><span>${dur(j.elapsed)} elapsed</span></div>
+      ${j.progress ? progBar(j, 0, false) : ""}
+      <div class="row sub" style="margin-top:6px">${j.progress ? `<span><b>${progText(j.progress)}</b></span>` : ""}<span>started ${t(j.started || j.submitted)}</span><span>${dur(j.elapsed)} elapsed</span>${j.eta_from === "progress" ? `<span>done ~${day(j.eta)} by its progress</span>` : ""}</div>
       ${programText(j)}</div>`;
   // rq pause --yield: a job stopped with its memory, its main turn given to the queue until it takes it back
   const yieldCard = j => `<div class="card" style="margin-top:8px">
