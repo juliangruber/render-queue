@@ -2836,9 +2836,6 @@ def parse_since(text, now=None):
     """rq overruns --since: a duration back from now (24h, 90m), a time today (06:00), or a day (12-28, 12-28 06:00)."""
     now = now or time.time()
     text = (text or "").strip()
-    d = parse_duration(text)
-    if d:
-        return now - d
     lt = time.localtime(now)
     for fmt, has_day in (("%H:%M", False), ("%m-%d %H:%M", True), ("%m-%d", True)):
         try:
@@ -2847,8 +2844,10 @@ def parse_since(text, now=None):
             continue
         mon, day = (t.tm_mon, t.tm_mday) if has_day else (lt.tm_mon, lt.tm_mday)
         year = lt.tm_year - (1 if has_day and (mon, day) > (lt.tm_mon, lt.tm_mday) else 0)
-        return time.mktime((year, mon, day, t.tm_hour if fmt != "%m-%d" else 0, t.tm_min, 0, 0, 0, -1))
-    return None
+        at = time.mktime((year, mon, day, t.tm_hour if fmt != "%m-%d" else 0, t.tm_min, 0, 0, 0, -1))
+        return at - 86400 if not has_day and at > now else at
+    d = parse_duration(text) if re.fullmatch(r"(\d+(\.\d+)?\s*[hms]?\s*)+", text.lower()) else None
+    return now - d if d else None
 
 
 def overrun_events(since):
@@ -4625,9 +4624,11 @@ def cmd_status(args):
         return "  " + ", ".join(marks) if marks else ""
     r = snap["running"]
     if r:
-        print("\nrunning:  %s  %s/%s  %s elapsed, expected %s, done ~%s%s%s" % (
+        over = r["expected"] and r["elapsed"] is not None and r["elapsed"] > r["expected"]
+        print("\nrunning:  %s  %s/%s  %s elapsed, expected %s, %s%s%s" % (
             r["id"], r["project"], r["name"], fmt_duration(r["elapsed"]), fmt_duration(r["expected"]),
-            fmt_time(r["eta"]), "  PAUSED" if r["paused"] else "", seen(r)))
+            "OVER its estimate by %s, so the times below are too early" % fmt_duration(r["elapsed"] - r["expected"])
+            if over else "done ~%s" % fmt_time(r["eta"]), "  PAUSED" if r["paused"] else "", seen(r)))
     for j in snap.get("yielded") or []:
         print("\npaused:   %s  %s/%s  %s run of %s, its turn given to the queue: %s%s" % (
             j["id"], j["project"], j["name"], fmt_duration(j.get("ran")), fmt_duration(j.get("expected")),
