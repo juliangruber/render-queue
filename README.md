@@ -336,6 +336,8 @@ rq hold ID [--free 30G]      (a queued job keeps its place but doesn't start: un
                              that much disk space is free; the jobs behind it go first)
 rq run --mem 40G ...         (the job's memory peak, GiB: it starts only while that plus 10 GiB are available)
 rq run --cores 1 --mem 8G [--gpu] ...   (the cores it keeps busy: it may run beside other jobs that declared theirs)
+rq declare ID --cores 1 --mem 8G [--gpu]   (the same for a job already queued or running; a queued one's older
+                             rq supervisor is woken to wait with this rq, so it can take the beside turn)
 rq disk [PROJECT]            (free space, what each project's files take, private and apparent, the change in 24 h,
                              the folders that grew, and the disk alerts; from the dispatcher's hourly scan)
 rq start [--port 8642]       (start the dispatcher and the status page detached, one per machine)

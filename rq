@@ -125,7 +125,8 @@ SIDE = {"light": GRANT_LIGHT, "still": GRANT_STILL}
 side = lambda j: j.get("kind") in SIDE  # a light job or a still, not (or no longer) in the main queue
 # the turn files a job of a kind may get: the main queue's, a side queue's, and the light queue's second
 SLOTS = {"light": [GRANT_LIGHT, GRANT_LIGHT_2], "still": [GRANT_STILL] + GRANTS_STILL_MORE}
-# any_slot a supervisor must have written for a turn past a queue's first: 2 knows the stills' further turns
+# any_slot a supervisor must have written for a turn past a queue's first: 2 knows the stills' further turns, 3 the
+# main queue's beside turn
 SLOT_NEEDS = {"light": 1, "still": 2}
 # the main queue's turns beside its first, for jobs that declare their cores and memory (rq run --cores N --mem SIZE;
 # the user's rule, 2026-12-29: a single-core suite shouldn't hold the whole machine for hours)
@@ -2482,6 +2483,8 @@ def dispatch_beside(state, jobs, gate):
         state["beside"] = "%s waits for a light job or still to end (%d jobs at a time)" % (job["id"], JOBS_MAX)
         return
     why = beside_blocker(running, job)
+    if not why and (job.get("any_slot") or 0) < 3:  # (its rq supervisor, older, looks only at the main turn)
+        why = "%s waits: its rq supervisor is older than the beside turn" % job["id"]
     if why:
         if job.get("cores"):
             state["beside"] = why
@@ -3031,6 +3034,36 @@ def overrun_sweep(jobs):
                 cancel_job(new, "overran: %s against an estimate of %s, and nobody extended it with rq extend"
                            % (fmt_duration(rt), fmt_duration(job["estimate"])))
                 log_overrun("cancel", new, run=round(rt), deadline=dl)
+
+
+def cmd_declare(args):
+    """rq declare ID --cores N --mem SIZE [--gpu]: a queued or running main job's cores and memory, after the fact
+    (for jobs submitted before rq run --cores). A queued job whose rq supervisor waits with older rq code is woken to
+    wait again with this one (its kind becomes "main"), so it can take the beside turn."""
+    job = find_job(args.id)
+    if job["status"] not in ("queued", "granted", "running") or side(job):
+        sys.exit("rq: %s is %s; rq declare is for main queue jobs that are queued or running" % (
+            job["id"], job["status"] if job["status"] in TERMINAL else "a " + side_words(job)))
+    if job.get("exclusive"):
+        sys.exit("rq: %s is exclusive: it runs alone, so its cores don't matter" % job["id"])
+    mem = parse_mem(args.mem) if args.mem else job.get("mem")
+    if args.mem and not mem:
+        sys.exit("rq: --mem takes a size like 40G")
+    if not (1 <= args.cores <= (os.cpu_count() or 1)):
+        sys.exit("rq: --cores takes a whole number from 1 to %d" % (os.cpu_count() or 1))
+    if not mem:
+        sys.exit("rq: %s has no --mem yet: give it with --mem (its measured peak)" % job["id"])
+    changes = {"cores": args.cores, "mem": mem, "gpu": True if args.gpu else None,
+               "declared": {"at": round(time.time(), 1), "by": submitter(job.get("project"))}}
+    wake = job["status"] == "queued" and (job.get("any_slot") or 0) < 3 and (job.get("v") or 1) >= 2 \
+        and not job.get("pgid")
+    if wake:
+        changes["kind"] = "main"
+    new = update_job(job["id"], only_if=lambda j: j["status"] in ("queued", "granted", "running"), **changes)
+    if not new:
+        sys.exit("rq: %s changed meanwhile; try again" % job["id"])
+    print("rq: %s: --cores %d --mem %.0fG%s%s" % (job["id"], args.cores, mem / 2**30, " --gpu" if args.gpu else "",
+          "; its rq supervisor wakes to wait with this rq, so it can start beside others" if wake else ""))
 
 
 def cmd_extend(args):
@@ -4183,10 +4216,10 @@ def cmd_supervise(args):
     me = {"pid": os.getpid(), "start": proc_start(os.getpid())}
     # any_slot: this supervisor (and its waiter) look at every turn file of the job's kind, see dispatch_side
     if args.waited:  # the job's owner already: this very process (an exec keeps the pid)
-        job = update_job(job_id, only_if=lambda j: (j.get("owner") or {}).get("pid") == os.getpid(), any_slot=2)
+        job = update_job(job_id, only_if=lambda j: (j.get("owner") or {}).get("pid") == os.getpid(), any_slot=3)
     else:  # (the dispatcher may have granted it already: it can do that as soon as the record exists)
         job = update_job(job_id, only_if=lambda j: (j.get("v") or 1) >= 2 and j["status"] in ("queued", "granted")
-                         and not j.get("owner"), owner=me, client_pid=os.getpid(), any_slot=2)
+                         and not j.get("owner"), owner=me, client_pid=os.getpid(), any_slot=3)
     if not job:
         say("rq supervisor of %s: not starting, the job is %s" % (job_id, (load_job(job_id) or {}).get("status")))
         sup.release()
@@ -5249,6 +5282,12 @@ def main():
     e.add_argument("id")
     e.add_argument("duration")
     e.add_argument("--why", help="needed to raise an estimate over 1h for a job that gave no reason")
+    dc = sub.add_parser("declare", help="a queued or running main job's cores and memory, after the fact: "
+                                        "rq declare ID --cores 1 --mem 8G [--gpu]")
+    dc.add_argument("id")
+    dc.add_argument("--cores", type=int, required=True)
+    dc.add_argument("--mem")
+    dc.add_argument("--gpu", action="store_true")
     x = sub.add_parser("extend", help="let a job run longer than its deadline: rq extend ID 30m --why \"...\"")
     x.add_argument("id")
     x.add_argument("duration")
@@ -5278,7 +5317,7 @@ def main():
         sys.exit({"wait": cmd_wait, "mine": cmd_mine, "_supervise": cmd_supervise}[args.cmd](args))
     {"status": cmd_status, "cancel": cmd_cancel, "pause": cmd_pause,
      "resume": lambda a: cmd_pause(a, False), "move": cmd_move, "keep": cmd_keep, "hold": cmd_hold, "disk": cmd_disk, "_diskscan": cmd_diskscan, "estimate": cmd_estimate,
-     "extend": cmd_extend, "overruns": cmd_overruns, "estimates": cmd_estimates, "log": cmd_log, "daemon": cmd_daemon,
+     "extend": cmd_extend, "declare": cmd_declare, "overruns": cmd_overruns, "estimates": cmd_estimates, "log": cmd_log, "daemon": cmd_daemon,
      "start": cmd_start}[args.cmd](args)
 
 
