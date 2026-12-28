@@ -62,6 +62,13 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .meter { position: relative; display: flex; height: 14px; background: var(--bar); border-radius: 4px; overflow: hidden; margin: 12px 0 10px; }
 .meter > div { height: 100%; border-right: 2px solid var(--panel); transition: width .6s; }
 .meter > div:last-child { border-radius: 0 4px 4px 0; }
+/* what the running jobs declared (rq run --cores --mem), one segment per job; the filled part is what it uses now */
+.dmeter { position: relative; display: flex; height: 10px; background: var(--bar); border-radius: 3px; overflow: hidden; margin: -4px 0 10px; }
+.dmeter > .d { position: relative; height: 100%; border-right: 2px solid var(--panel); box-sizing: border-box; transition: width .6s; }
+.dmeter > .d > .fill { position: absolute; left: 0; top: 0; bottom: 0; transition: width .6s; }
+.dmeter > .d.whole { background: repeating-linear-gradient(45deg, var(--s0) 0 3px, transparent 3px 7px) !important; }
+.dmeter > .d.over { outline: 2px solid var(--bad); outline-offset: -2px; }
+.legend span.sw.decl { background: linear-gradient(90deg, var(--muted) 50%, var(--bar) 50%); outline: 1px solid var(--muted); outline-offset: -1px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; }
 .legend span.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .legend b { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -278,6 +285,24 @@ function showGpu(g) {
 }
 
 let lastDeclared = null;
+// the lower bar: one segment per running job, as wide as it declared (a main job without --cores: the rest of the
+// machine, hatched; a light job or still without a declaration: what it uses), filled as far as it uses it now
+function declMeter(what, total) {
+  const jobs = lastDeclared.by_job, cpu = what === "cpu";
+  const decl = j => cpu ? j.cores : j.mem, now = j => (cpu ? j.cores_now : j.rss) || 0;
+  const unit = x => cpu ? `${cores(x)} cores` : `${gib(x)} GiB`;
+  const fixed = jobs.reduce((a, j) => a + (decl(j) || (j.whole && cpu ? 0 : now(j))), 0);
+  const segs = jobs.map(j => {
+    const whole = cpu && j.whole;
+    const width = whole ? Math.max(0, total - fixed) : Math.max(decl(j) || 0, now(j));
+    const over = decl(j) && now(j) > decl(j) * (cpu ? 1 : 1.1) + (cpu ? 2 : 0);
+    const title = `${j.project}/${j.name}: ${unit(now(j))} in use` + (whole ? ", no --cores declared: it holds the whole machine"
+      : decl(j) ? ` of ${unit(decl(j))} declared` : ` (no ${cpu ? "--cores" : "--mem"} declared)`);
+    return `<div class="d${whole ? " whole" : ""}${over ? " over" : ""}" title="${esc(title)}" style="width:${Math.min(100, 100 * width / total)}%;background:color-mix(in srgb, ${color(j.project)} 30%, transparent)">
+      <div class="fill" style="width:${width ? Math.min(100, 100 * now(j) / width) : 0}%;background:${color(j.project)}"></div></div>`;
+  }).join("");
+  return `<div class="dmeter" role="img" aria-label="declared by the running jobs, filled as far as they use it">${segs}</div>`;
+}
 function showMem(m) {
   const dc = lastDeclared;
   if (!m || !m.avail || !m.total) { $("mem").innerHTML = `<span class="sub">memory unavailable</span>`; return; }
@@ -286,12 +311,13 @@ function showMem(m) {
   const low = m.left < m.margin;
   $("mem").innerHTML = `<div class="cores-head"><span class="hero">${G(m.avail)} of ${G(m.total)} GiB</span>
       <span class="sub">memory available, as macOS judges it (free, inactive and purgeable pages)${low ? " · <b>jobs wait for memory</b>" : ""}</span></div>
-    <div class="meter" role="img" aria-label="memory: ${G(used)} GiB not available, ${G(coming)} GiB still to come for running jobs, ${G(m.total)} GiB in all"
-      title="not available: what macOS doesn't count as available (wired, active, compressed); still to come: what running jobs declared with --mem but don't hold yet; the line: the ${G(m.margin)} GiB that stay free">
-      <div style="width:${pct(used)}%;background:var(--muted)"></div><div style="width:${pct(coming)}%;background:var(--muted);opacity:.4"></div>
+    <div class="meter" role="img" aria-label="memory: ${G(used)} GiB not available, ${G(m.total)} GiB in all"
+      title="not available: what macOS doesn't count as available (wired, active, compressed); the line: the ${G(m.margin)} GiB that stay free">
+      <div style="width:${pct(used)}%;background:var(--muted)"></div>
       <div style="position:absolute;left:${100 - pct(m.margin)}%;top:0;bottom:0;width:2px;border:none;background:var(--ink);opacity:.5"></div></div>
-    <div class="legend"><span><span class="sw" style="background:var(--muted)"></span>not available <b>${G(used)}</b></span>${coming ? `<span><span class="sw" style="background:var(--muted);opacity:.4"></span>still to come for running jobs <b>${G(coming)}</b></span>` : ""}<span><span class="sw" style="background:var(--ink);opacity:.5;width:2px"></span>the ${G(m.margin)} GiB that stay free</span></div>
-    ${dc && dc.jobs ? `<div class="sub" style="margin-top:6px">Running jobs: <b>${gib(dc.rss)} GiB</b> in use${dc.mem ? ` · <b>${gib(dc.mem)} GiB</b> declared by ${dc.mem_jobs} of ${dc.jobs} (--mem)` : " · none declared --mem"}${dc.mem_jobs < dc.jobs && dc.rss_undeclared ? ` · ${gib(dc.rss_undeclared)} GiB of it by jobs without --mem` : ""}</div>` : ""}`;
+    ${dc && dc.by_job && dc.by_job.length ? declMeter("mem", m.total) : ""}
+    <div class="legend"><span><span class="sw" style="background:var(--muted)"></span>not available <b>${G(used)}</b></span>${dc && dc.by_job && dc.by_job.length ? '<span><span class="sw decl"></span>lower bar: declared by the running jobs (--mem), filled as far as they hold it</span>' : ""}<span><span class="sw" style="background:var(--ink);opacity:.5;width:2px"></span>the ${G(m.margin)} GiB that stay free</span></div>
+`;
 }
 
 function showCores(u) {
@@ -305,13 +331,12 @@ function showCores(u) {
   const tipText = r => r.other ? `<b>others</b> · ${cores(r.cores)} cores: system, apps and everything outside the projects`
     : `<b>${esc(r.p)}</b> · ${cores(r.cores)} cores${r.low >= 0.05 ? ` (${cores(r.low)} light)` : ""}`;
   const dc = lastDeclared;
-  const declLine = dc && dc.jobs ? `<div class="sub" style="margin-top:6px">Running jobs: ${dc.whole.length ? `<b>the whole machine</b> (${dc.whole.length > 1 ? dc.whole.length + " jobs declare" : "a job declares"} no --cores)` : `<b>${dc.cores} of ${u.cores}</b> cores declared`}, <b>${cores(dc.cores_now)}</b> in use by them</div>` : "";
-  const declMark = dc && dc.jobs && !dc.whole.length && dc.cores ? `<div style="position:absolute;left:${Math.min(100, 100 * dc.cores / u.cores)}%;top:0;bottom:0;width:2px;border:none;background:var(--ink);opacity:.5" title="declared by the running jobs: ${dc.cores} cores"></div>` : "";
+  const declBar = dc && dc.by_job && dc.by_job.length ? declMeter("cpu", u.cores) : "";
   $("cores").innerHTML = `<div class="cores-head"><span class="hero">${cores(u.sessions)} of ${u.cores}</span>
       <span class="sub">cores used by the projects</span></div>
     <div class="meter" role="img" aria-label="${esc(busy.map(r => r.p + " " + cores(r.cores) + " cores").join(", ") || "no session is using the CPU")}">
-      ${order.map(r => `<div data-p="${esc(r.p)}" style="width:${Math.min(100, 100 * r.cores / u.cores)}%;background:${color(r.p)}"></div>`).join("")}${declMark}</div>
-    <div class="legend">${busy.sort((a, b) => (!!a.other - !!b.other) || (b.cores - a.cores)).map(r => `<span><span class="sw" style="background:${color(r.p)}"></span>${esc(r.p)} <b>${cores(r.cores)}</b>${r.low >= r.cores / 2 ? ' <span class="sub">light</span>' : ""}</span>`).join("") || '<span class="sub">no session is using the CPU</span>'}</div>${declLine}`;
+      ${order.map(r => `<div data-p="${esc(r.p)}" style="width:${Math.min(100, 100 * r.cores / u.cores)}%;background:${color(r.p)}"></div>`).join("")}</div>${declBar}
+    <div class="legend">${busy.sort((a, b) => (!!a.other - !!b.other) || (b.cores - a.cores)).map(r => `<span><span class="sw" style="background:${color(r.p)}"></span>${esc(r.p)} <b>${cores(r.cores)}</b>${r.low >= r.cores / 2 ? ' <span class="sub">light</span>' : ""}</span>`).join("") || '<span class="sub">no session is using the CPU</span>'}${declBar ? '<span><span class="sw decl"></span>lower bar: declared by the running jobs, filled as far as they use it</span>' : ""}</div>`;
   const tip = $("tip");
   $("cores").querySelectorAll(".meter > div").forEach(el => {
     const r = busy.find(x => x.p === el.dataset.p);

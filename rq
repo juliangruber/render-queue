@@ -2557,7 +2557,10 @@ def cores_watch(jobs, state):
                                                                                 for j in run), 1),
         "mem": sum(j.get("mem") or 0 for j in run), "rss": sum(state["rss"].get(j["id"]) or 0 for j in run),
         "mem_jobs": sum(1 for j in run if j.get("mem")),
-        "rss_undeclared": sum(state["rss"].get(j["id"]) or 0 for j in run if not j.get("mem"))}
+        "rss_undeclared": sum(state["rss"].get(j["id"]) or 0 for j in run if not j.get("mem")),
+        "by_job": [{"id": j["id"], "project": j["project"], "name": j["name"], "kind": j.get("kind"),
+                    "cores": j.get("cores"), "cores_now": state["cpu"].get(j["id"]), "mem": j.get("mem"),
+                    "rss": state["rss"].get(j["id"]), "whole": not j.get("cores") and not side(j)} for j in run]}
 
 
 def pause_for_memory(job, pause):
