@@ -56,7 +56,16 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   wait for it, submit with `--detach`.
 - Don't pipe `rq run`, `rq light` or `rq still` (no `| tail`). Submit from a stable folder or a snapshot, not a workflow
   worktree that is deleted while the job may still run.
-- Always pass `--estimate` (e.g. `45m`, `2h30m`): the status page's times depend on it.
+- Always pass `--estimate` (e.g. `45m`, `2h30m`): `rq run` refuses a job without one (exit 64). The status page's
+  times and the job's deadline come from it. An estimate over 1h needs a one-line reason, `--why "..."`: what the
+  job does and why it takes this long (a full render needs none). Film reviews the reasons.
+- A job's deadline is its estimate plus half of it (at least 10 min, at most 1 h) of running time; pauses don't
+  count (the user's rule, 2026-12-28, in place of his manual reviews of jobs that ran over). When a job passes it,
+  it keeps running and your `rq run` or `rq wait` prints the overrun and exits 76. Then either
+  `rq extend ID 30m --why "..."` (why it needs longer) or `rq cancel ID`, and `rq wait ID` again. With neither
+  within 30 min, rq cancels it. A job nobody watches can't wake you: watch your jobs. `rq estimate` doesn't move a
+  running job's deadline. Every reason, extension and cancel is in `rq overruns`, which film reviews each round;
+  `rq estimates` shows where your estimates run short.
 - Freeze what a queued job runs: commit first and run it from a snapshot of that commit (e.g. `git worktree add`),
   so later edits don't change a queued job. From a snapshot outside the project folder, pass `--project NAME` (the
   project's folder name), and have the job write its pictures and videos into the project folder or its
@@ -80,7 +89,8 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   queue, and continues when it's its turn.
 - A measurement that needs the machine to itself (render timing, GPU load) and a full render (a whole film or cut,
   not a section, a shot or a test; the user's rule, 2026-11-24) go through
-  `rq run --exclusive --name NAME --estimate 40m ... -- COMMAND`. It starts once no light job or still runs, and
+  `rq run --exclusive --name NAME --estimate 40m ... -- COMMAND` (a full render: `rq run --full-render`, which is
+  exclusive and never cancelled for running over time). It starts once no light job or still runs, and
   none starts beside it until it ends: it holds up everyone else, so use it only for the measuring runs themselves
   (not the renders around them) and for full renders.
 - Work that renders nothing and isn't computationally heavy runs off the queue, directly, at low priority

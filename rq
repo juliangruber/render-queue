@@ -10,10 +10,13 @@ streams the job's output live and exits with the job's exit code. Stopping it
 `rq wait ID` watches a job again. The dispatcher (`rq daemon`) only decides
 whose turn it is and serves the status page.
 
-  rq run --name NAME (--output PATH... | --no-output) [--project P] [--estimate 90m] [--detach]
-         [--again | --replace] [--exclusive] -- COMMAND [ARGS...]
-                                (--exclusive: alone on the machine until it ends, for measurements and full renders;
-                                 see README)
+  rq run --name NAME (--output PATH... | --no-output) --estimate 90m [--why "..."] [--project P] [--detach]
+         [--again | --replace] [--exclusive | --full-render] -- COMMAND [ARGS...]
+                                (--exclusive: alone on the machine until it ends, for measurements; --full-render:
+                                 the same for a whole film or cut, never cancelled for overrunning; see README)
+                                (--estimate is required; over 1h it needs --why, except a full render. A job that
+                                 passes its estimate by half of it (10 min to 1 h) wakes its watcher (exit 76):
+                                 rq extend it or rq cancel it; with neither, rq cancels it 30 min later)
   rq light --name NAME (--output PATH... | --no-output) [--project P] [--detach] [--again | --replace]
          -- COMMAND [ARGS...]   (light work: the light queue, one at a time (two while the main queue runs
                                 nothing), at nice 10)
@@ -33,7 +36,11 @@ whose turn it is and serves the status page.
   rq move ID before OTHER | rq move ID after OTHER   (put a queued job right before or after another queued
                             job in the same queue; every other job keeps its place)
   rq move ID queue          (pause a running light job or still and move it to the end of the main queue)
-  rq estimate ID 90m        (set or correct a job's expected duration)
+  rq estimate ID 90m [--why "..."]   (set or correct a job's expected duration; over 1h it needs a reason; a
+                            running job's deadline doesn't move with it)
+  rq extend ID 30m --why "..."   (a job past its deadline, or about to be: let it run that much longer)
+  rq overruns [--since 24h] (the reasons for long jobs, overruns, extensions and cancels, for review)
+  rq estimates [--days 30] [--project P]   (estimates against running times, by project and kind of job)
   rq hold ID [--free 30G]   (a queued job keeps its place but doesn't start, until rq hold ID --off or, with
                             --free, until that much disk space is free; the jobs behind it go first)
   rq keep ID                (when the user says so: a light job may run longer than 5 min)
@@ -60,9 +67,12 @@ signal n ended it (also when it was cancelled while running, e.g. 143); 130
 cancelled before it ran; 75 lost; 129 the session it reported to ended while
 it watched; 128+n when the watcher itself got signal n (143 for a TaskStop,
 the job carries on; the last line says which); 141 nobody read its output any
-more. rq run refuses with (nothing was queued): 64 no --output and no
+more; 76 the job passed its deadline and keeps running (rq extend ID 30m --why
+"..." or rq cancel ID, then rq wait ID; with neither, rq cancels it after 30
+min, never a full render). rq run refuses with (nothing was queued): 64 no --output and no
 --no-output, both, an --output outside the project or not a picture or video,
-or a --project that isn't one folder name; 65 an identical job is still queued or running and unwatched; 69 an
+a --project that isn't one folder name, no --estimate, or an estimate over 1h
+without --why (a full render needs none); 65 an identical job is still queued or running and unwatched; 69 an
 older dispatcher runs. 70: the job's supervisor could not start. --detach
 exits 0 once the job is submitted.
 """
@@ -119,6 +129,7 @@ SLOT_NEEDS = {"light": 1, "still": 2}
 JOBS_MAX = 3  # jobs at a time in all queues together, borrowed turns included (the user's rule, 2026-11-22)
 turn_paths = lambda kind: SLOTS.get(kind, [GRANT])
 ORDER = os.path.join(STATE, "order.json")
+OVERRUNS = os.path.join(STATE, "overruns.jsonl")  # one JSON line per reason, overrun, extension and cancel
 KEEP_RULES = os.path.join(STATE, "keep.json")  # rq keep --match: [{match, until, added}]
 DISPATCHER = os.path.join(STATE, "dispatcher.json")
 ROOT = os.path.realpath(os.environ.get("RQ_ROOT") or os.path.dirname(HOME))  # the folder that holds the projects
@@ -129,6 +140,14 @@ DISK_LOW = 20e9  # rq status warns below this much free space on the state disk
 # a job starts only while this much memory stays available after it (the user's rule, 2026-12-27: a Mac out of
 # memory stops answering its watchdog and restarts, as on 2026-12-21 with jobs paused beside a big one)
 MEM_MARGIN = float(os.environ.get("RQ_MEM_MARGIN", 10)) * 2**30
+# Over-time jobs (the user's rule, 2026-12-28, in place of his manual reviews): a main queue job needs --estimate, and
+# one over WHY_OVER also a reason (--why). A running job that passes its estimate by its margin (half its estimate,
+# at least OVER_MIN, at most OVER_MAX) gets a deadline: its watcher wakes its session (exit EXIT_OVERRUN), and with no
+# rq extend within OVER_GRACE rq cancels it. Full renders (--full-render) are never cancelled. Every reason, overrun,
+# extension and cancel goes into OVERRUNS (rq overruns), which film reviews.
+WHY_OVER = 3600
+OVER_MIN, OVER_MAX, OVER_SHARE = int(os.environ.get("RQ_OVER_MIN", 600)), 3600, 0.5  # (RQ_OVER_MIN: tests)
+OVER_GRACE = int(os.environ.get("RQ_OVER_GRACE", 1800))
 TICK = 2
 QUIET_NICE = 10  # processes at this niceness or more don't block the queue (stills, previews, tests)
 GROUP_HEAVY_CPU = 80  # a project's process group using this much CPU (%) outside the queue blocks it
@@ -2355,6 +2374,7 @@ def dispatch_once(state):
         time.sleep(TEST_DISPATCH_DELAY)
     try:
         sweep(jobs)
+        overrun_sweep(jobs)
         repair_grants(jobs)
         apply_keep(jobs)
         gate = mem_gate(jobs)
@@ -2688,6 +2708,261 @@ def cmd_disk(args):
     return 0
 
 
+# ---------- over-time jobs: deadlines, rq extend, rq overruns, rq estimates ----------
+
+def over_margin(estimate):
+    """How far past its estimate a job may run before it overruns: half the estimate, at least OVER_MIN, at most
+    OVER_MAX (the user's rule, 2026-12-28)."""
+    return max(OVER_MIN, min(OVER_MAX, OVER_SHARE * estimate))
+
+
+def job_deadline(job):
+    """The running time (pauses left out) at which a job overruns: its estimate plus its margin, as fixed when it
+    first ran, moved on by rq extend. None without an estimate."""
+    if job.get("deadline"):
+        return job["deadline"]
+    est = job.get("estimate")
+    return est + over_margin(est) if est else None
+
+
+def log_overrun(event, job, **fields):
+    """One line in OVERRUNS: a reason (rq run --why), an overrun, an extension or a cancel."""
+    rec = {"at": round(time.time(), 1), "event": event, "id": job["id"], "project": job.get("project"),
+           "name": job.get("name"), "estimate": job.get("estimate")}
+    if job.get("full_render"):
+        rec["full_render"] = True
+    rec.update(fields)
+    try:
+        with open(OVERRUNS, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+def overrun_text(job, again=False):
+    """What a watcher says when its job overruns: how far, and what the session does now."""
+    o, jid = job["overrun"], job["id"]
+    head = ("%s is past its deadline since %s and nobody extended it yet" % (jid, fmt_time(o["at"])) if again else
+            "OVERRUN %s: it has run %s against its estimate of %s (deadline %s); the job keeps running"
+            % (jid, fmt_duration(o["run"]), fmt_duration(job.get("estimate")), fmt_duration(o["deadline"])))
+    ext = rq_cmd("extend", jid, "30m", "--why", '"..."')
+    if not o.get("cancel_at"):
+        return ("%s. A full render isn't cancelled, but the overrun is logged for film's review: %s says why it needs "
+                "longer, %s stops it; then %s watches it again." % (head, ext, rq_cmd("cancel", jid),
+                                                                    rq_cmd("wait", jid)))
+    return ("%s. %s lets it run on (say why it needs longer; film reviews it), %s stops it; then %s watches it again. "
+            "With neither, rq cancels it at %s." % (head, ext, rq_cmd("cancel", jid), rq_cmd("wait", jid),
+                                                    fmt_time(o["cancel_at"])))
+
+
+def overrun_sweep(jobs):
+    """On every tick: give each running main queue job its deadline when it first runs, mark the ones that pass it
+    (their watchers wake their sessions), and cancel those nobody extended within OVER_GRACE. Only jobs submitted
+    under this rule (overrun_rule), never a full render, and never one paused meanwhile."""
+    now = time.time()
+    for job in list(jobs.values()):
+        if job["status"] != "running" or side(job) or not job.get("overrun_rule") or not job.get("estimate"):
+            continue
+        jid = job["id"]
+        rt = run_time(job, now)
+        if rt is None:
+            continue
+        if not job.get("deadline"):
+            dl = job_deadline(job)
+            new = update_job(jid, only_if=lambda j: j["status"] == "running" and not j.get("deadline"), deadline=dl)
+            jobs[jid] = job = new or load_job(jid) or job
+        dl, o = job.get("deadline"), job.get("overrun")
+        if not dl:
+            continue
+        if not o:
+            if rt > dl:
+                o = {"at": round(now, 1), "run": round(rt), "deadline": dl,
+                     "cancel_at": None if job.get("full_render") else round(now + OVER_GRACE, 1)}
+                new = update_job(jid, only_if=lambda j: j["status"] == "running" and not j.get("overrun")
+                                 and j.get("deadline") == dl, overrun=o)
+                if new:
+                    jobs[jid] = new
+                    log_overrun("overrun", new, run=o["run"], deadline=dl, cancel_at=o["cancel_at"],
+                                watched=bool(live_watchers(new)))
+            continue
+        if o.get("cancel_at") and now >= o["cancel_at"] and not o.get("cancelled") and not has_flag(jid, "paused") \
+                and not being_cancelled(job):
+            new = update_job(jid, only_if=lambda j: j["status"] == "running"
+                             and (j.get("overrun") or {}).get("at") == o["at"], overrun=dict(o, cancelled=round(now, 1)))
+            if new:
+                jobs[jid] = new
+                cancel_job(new, "overran: %s against an estimate of %s, and nobody extended it with rq extend"
+                           % (fmt_duration(rt), fmt_duration(job["estimate"])))
+                log_overrun("cancel", new, run=round(rt), deadline=dl)
+
+
+def cmd_extend(args):
+    """rq extend ID 30m --why "...": the job may run that much longer than its deadline (or than now, once it
+    overran), and a pending auto-cancel is off. The reason goes into rq overruns."""
+    job = find_job(args.id)
+    if job["status"] in TERMINAL:
+        sys.exit("rq: %s is already %s" % (job["id"], job["status"]))
+    by = parse_duration(args.duration)
+    if not by:
+        print("rq: %r isn't a duration (e.g. 30m, 1h)" % args.duration, file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    why = (args.why or "").strip()
+    if not why:
+        print("rq: rq extend needs a one-line reason: --why \"...\" (why it needs longer; film reviews it)",
+              file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    now = time.time()
+    if not job.get("estimate") and not job.get("deadline"):
+        print("rq: %s has no estimate, so no deadline to extend: %s sets one" % (
+            job["id"], rq_cmd("estimate", job["id"], "DURATION")), file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    ran = lambda j: run_time(j, now) or 0
+    new = update_job(job["id"], only_if=lambda j: j["status"] not in TERMINAL,
+                     deadline=lambda j: max(job_deadline(j) or 0, ran(j)) + by, overrun=None,
+                     extensions=lambda j: (j.get("extensions") or []) + [
+                         {"at": round(now, 1), "by": by, "why": why, "run": round(ran(j))}])
+    if not new:
+        sys.exit("rq: %s has just ended" % job["id"])
+    log_overrun("extend", new, by=by, why=why, run=round(ran(new)), deadline=new["deadline"],
+                was_overrun=bool(job.get("overrun")))
+    left = new["deadline"] - ran(new)
+    print("rq: %s may now run %s in all (%s more from now, about %s if it isn't paused)%s; %s watches it again"
+          % (new["id"], fmt_duration(new["deadline"]), fmt_duration(left),
+             fmt_time(now + left) if new["status"] == "running" else "once it runs",
+             "; the auto-cancel is off" if job.get("overrun") else "", rq_cmd("wait", new["id"])))
+
+
+def parse_since(text, now=None):
+    """rq overruns --since: a duration back from now (24h, 90m), a time today (06:00), or a day (12-28, 12-28 06:00)."""
+    now = now or time.time()
+    text = (text or "").strip()
+    d = parse_duration(text)
+    if d:
+        return now - d
+    lt = time.localtime(now)
+    for fmt, has_day in (("%H:%M", False), ("%m-%d %H:%M", True), ("%m-%d", True)):
+        try:
+            t = time.strptime(text, fmt)
+        except ValueError:
+            continue
+        mon, day = (t.tm_mon, t.tm_mday) if has_day else (lt.tm_mon, lt.tm_mday)
+        year = lt.tm_year - (1 if has_day and (mon, day) > (lt.tm_mon, lt.tm_mday) else 0)
+        return time.mktime((year, mon, day, t.tm_hour if fmt != "%m-%d" else 0, t.tm_min, 0, 0, 0, -1))
+    return None
+
+
+def overrun_events(since):
+    out = []
+    try:
+        with open(OVERRUNS) as f:
+            for row in f:
+                try:
+                    rec = json.loads(row)
+                except ValueError:
+                    continue
+                if rec.get("at", 0) >= since:
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+def cmd_overruns(args):
+    """rq overruns [--since 24h]: the reasons given for long jobs, the overruns, the extensions and the cancels,
+    oldest first, for film's review; then the jobs that are past their deadline now."""
+    since = parse_since(args.since)
+    if since is None:
+        sys.exit("rq: --since takes 24h, 06:00, 12-28 or 12-28 06:00")
+    events = overrun_events(since)
+    if args.json:
+        print(json.dumps(events, indent=1))
+        return
+    words = {"reason": "reason", "overrun": "OVERRUN", "extend": "extended", "cancel": "CANCELLED"}
+    print("since %s: %d entries (%s)" % (time.strftime("%m-%d %H:%M", time.localtime(since)), len(events), OVERRUNS))
+    for e in events:
+        what = "%s/%s" % (e.get("project"), e.get("name"))
+        est = fmt_duration(e.get("estimate"))
+        if e["event"] == "reason":
+            detail = "estimate %s%s: %s" % (est, ", full render" if e.get("full_render") else "", e.get("why"))
+        elif e["event"] == "overrun":
+            detail = "ran %s, estimate %s, deadline %s; %s%s" % (
+                fmt_duration(e.get("run")), est, fmt_duration(e.get("deadline")),
+                "full render, not cancelled" if not e.get("cancel_at") else "cancel at %s if not extended"
+                % fmt_time(e["cancel_at"]), "" if e.get("watched", True) else "; nobody watched it")
+        elif e["event"] == "extend":
+            detail = "+%s at %s of running (now %s in all)%s: %s" % (
+                fmt_duration(e.get("by")), fmt_duration(e.get("run")), fmt_duration(e.get("deadline")),
+                " after its overrun" if e.get("was_overrun") else "", e.get("why"))
+        else:
+            detail = "after %s of running against an estimate of %s; nobody extended it" % (
+                fmt_duration(e.get("run")), est)
+        print("  %s  %-9s %s  %s\n      %s" % (time.strftime("%m-%d %H:%M", time.localtime(e["at"])),
+                                             words.get(e["event"], e["event"]), what, e["id"], detail))
+    now = time.time()
+    over = [j for j in all_jobs() if j["status"] not in TERMINAL and j.get("overrun")]
+    if over:
+        print("\npast their deadline now:")
+        for j in over:
+            o = j["overrun"]
+            print("  %s  %s/%s  ran %s of %s estimated; %s" % (
+                j["id"], j["project"], j["name"], fmt_duration(run_time(j, now)), fmt_duration(j.get("estimate")),
+                "full render" if not o.get("cancel_at") else "cancelled at %s unless extended" % fmt_time(o["cancel_at"])))
+
+
+def name_family(name):
+    """A job name without its commit or id parts (whatsetup-suite-540c7fd: whatsetup-suite), so runs of one kind
+    of job count together."""
+    return re.sub(r"-[0-9a-f]{7,40}(?=-|$)", "", name or "") or name
+
+
+def cmd_estimates(args):
+    """rq estimates [--days 30] [--project P]: per project and kind of job, the estimates against the running times
+    of its runs that ended done, so steady under-estimates show."""
+    cutoff = time.time() - args.days * 86400
+    groups = {}
+    for folder in (JOBS, OLD):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for e in entries:
+            if not e.name.endswith(".json"):
+                continue
+            try:
+                if e.stat().st_mtime < cutoff:
+                    continue
+            except OSError:
+                continue
+            job = read_json(e.path)
+            if not job or job.get("status") != "done" or side(job) or not job.get("estimate"):
+                continue
+            if args.project and job.get("project") != args.project:
+                continue
+            ran = took(job)
+            if not ran or (job.get("finished") or 0) < cutoff:
+                continue
+            key = (job.get("project"), name_family(job.get("name")))
+            groups.setdefault(key, []).append((job["estimate"], ran))
+    rows = []
+    for (project, family), runs in groups.items():
+        ratios = [r / e for e, r in runs]
+        rows.append((statistics.median(ratios), project, family, len(runs), statistics.median(e for e, _ in runs),
+                     statistics.median(r for _, r in runs), max(ratios), sum(1 for x in ratios if x > 1)))
+    rows.sort(key=lambda r: -r[0])
+    if args.json:
+        print(json.dumps([{"project": r[1], "kind": r[2], "runs": r[3], "estimate_median": r[4],
+                           "took_median": r[5], "ratio_median": round(r[0], 2), "ratio_max": round(r[6], 2),
+                           "over": r[7]} for r in rows], indent=1))
+        return
+    print("done main queue jobs of the last %d days with an estimate, by project and kind of job (names without "
+          "their commit ids); took/est: actual over estimate, >1 is under-estimated" % args.days)
+    print("  %-10s %-44s %5s %9s %9s %8s %8s %5s" % ("project", "kind", "runs", "estimate", "took", "took/est",
+                                                    "worst", "over"))
+    for ratio, project, family, n, est, ran, worst, over in rows:
+        print("  %-10s %-44s %5d %9s %9s %8.2f %8.2f %5d" % (project, family[:44], n, fmt_duration(est),
+                                                           fmt_duration(ran), ratio, worst, over))
+
+
 def cmd_daemon(args):
     setup()
     lock = open(os.path.join(STATE, "dispatcher.lock"), "w")
@@ -2855,6 +3130,8 @@ EXIT_DUPLICATE = 65  # refused: an identical job is still queued or running and 
 EXIT_NO_RECORD = 66  # the job has no record
 EXIT_OLD_DISPATCHER = 69  # refused: the dispatcher is an older rq; nothing queued
 EXIT_NO_SUPERVISOR = 70  # the job's rq supervisor could not start; the job failed without running
+EXIT_OVERRUN = 76  # the job passed its deadline and keeps running: rq extend ID 30m --why "..." or rq cancel ID, then
+# rq wait ID; with neither, rq cancels it after OVER_GRACE (never a full render)
 
 
 def exit_code(job):
@@ -3015,10 +3292,21 @@ def cmd_run(args):
                              "renders/preview/", "--", "COMMAND"),
                       rq_cmd(args.cmd, "--name", "NAME", *est, "--no-output", "--", "COMMAND")), file=sys.stderr)
         return EXIT_USAGE
-    exclusive = bool(getattr(args, "exclusive", False))
-    if exclusive and not parse_duration(args.estimate):
-        print("rq: --exclusive needs --estimate: other jobs wait for it, all of them until it ends. Nothing was "
-              "queued.", file=sys.stderr)
+    full_render = bool(getattr(args, "full_render", False))
+    exclusive = bool(getattr(args, "exclusive", False)) or full_render
+    estimate = parse_duration(args.estimate)
+    if args.estimate and not estimate:
+        print("rq: --estimate takes a duration like 45m or 2h30m. Nothing was queued.", file=sys.stderr)
+        return EXIT_USAGE
+    if args.cmd == "run" and not estimate:
+        print("rq: rq run needs --estimate (e.g. --estimate 45m): the queue's times and the job's deadline come from "
+              "it. Nothing was queued.", file=sys.stderr)
+        return EXIT_USAGE
+    why = (getattr(args, "why", None) or "").strip()
+    if estimate and estimate > WHY_OVER and not why and not full_render:
+        print("rq: an estimate over %s needs a one-line reason: --why \"...\" (what the job does and why it takes this "
+              "long; film reviews the reasons). A full render (--full-render) needs none. Nothing was queued."
+              % fmt_duration(WHY_OVER), file=sys.stderr)
         return EXIT_USAGE
     argv = ["/bin/zsh", "-c", command[0]] if len(command) == 1 else command
     light = args.cmd in SIDE
@@ -3073,7 +3361,7 @@ def cmd_run(args):
     job_id, lock = claim_id(project, args.name)
     log_path = os.path.join(LOGS, job_id + ".log")
     job = {"id": job_id, "v": 2, "project": project, "name": args.name, "cwd": cwd, "command": text, "argv": argv,
-           "estimate": parse_duration(args.estimate), "client_pid": os.getpid(), "submitted": time.time(),
+           "estimate": estimate, "client_pid": os.getpid(), "submitted": time.time(),
            "status": "queued", "kind": args.cmd if light else "heavy", "submitter": submitter(project),
            "boot": boot_id()}
     if mem:
@@ -3084,6 +3372,12 @@ def cmd_run(args):
         job["no_output"] = True
     if exclusive:
         job["exclusive"] = True
+    if args.cmd == "run":
+        job["overrun_rule"] = 1  # the deadline applies (jobs from before the rule have none)
+    if full_render:
+        job["full_render"] = True
+    if why:
+        job["why"] = why
     try:
         job["tools"] = detect_tools(text, cwd)
     except Exception:
@@ -3096,6 +3390,8 @@ def cmd_run(args):
         write_json(ORDER, [job_id if i == old_id else i for i in line]
                    + [i for i in (read_json(ORDER, []) or []) if i not in line])
     save_job(job)
+    if why:
+        log_overrun("reason", job, why=why)
     pid = detach([sys.executable, RQ_PATH, "_supervise", job_id, "--lock-fd", str(lock)], log_path, keep_fd=lock)
     os.close(lock)
     t0, owner = time.time(), None
@@ -3294,6 +3590,10 @@ def watch(job_id, offset=0, seen=b"", pending=None, side=None, rest=None):
 
     pos, recent = offset, seen[-4096:]
     last, lost_since, next_check, place_cache = None, None, time.time() + 10, {}
+    since = time.time()  # an overrun from before this watcher began is only noted (its session knows of it)
+    first = load_job(job_id) or {}
+    if first.get("overrun") and first.get("status") not in TERMINAL:
+        line(overrun_text(first, again=True))
     while True:
         job = load_job(job_id)
         pos, data = read_from(log_path, pos)
@@ -3341,6 +3641,11 @@ def watch(job_id, offset=0, seen=b"", pending=None, side=None, rest=None):
         if orphaned:  # the session this task reported to is gone: nobody reads this; the job carries on
             line("the session that started this task is gone: " + stopped_line(job))
             return EXIT_ORPHANED  # (its watch file stays: the supervisor notes the result in this task's output file)
+        o = job.get("overrun")
+        if o and o.get("at", 0) >= since and job["status"] not in TERMINAL:  # wake the session: extend or cancel
+            line(overrun_text(job))
+            forget()
+            return EXIT_OVERRUN
         if side:
             side(emit)
         time.sleep(0.5)
@@ -3432,7 +3737,7 @@ def wait_many(ids, n):
         code = wait_one(jid, n, side=side, rest=lambda: [i for i in held if i != current[0]])
         codes[jid] = code
         release(jid)
-        if code in (EXIT_ORPHANED, EXIT_NO_OUTPUT):
+        if code in (EXIT_ORPHANED, EXIT_NO_OUTPUT, EXIT_OVERRUN):
             return code
     os.write(1, stamp("all %d jobs ended: %s" % (len(ids), ", ".join(
         "%s %s" % (i, "done" if codes[i] == 0 else "exit %d" % codes[i]) for i in ids))))
@@ -4130,9 +4435,21 @@ def cmd_estimate(args):
     seconds = parse_duration(args.duration)
     if not seconds:
         sys.exit("rq: %r isn't a duration (e.g. 45m, 2h30m)" % args.duration)
-    if not update_job(job["id"], only_if=lambda j: j["status"] not in TERMINAL, estimate=seconds):
+    why = (args.why or "").strip()
+    if seconds > WHY_OVER and not why and not job.get("why") and not job.get("full_render") and not side(job):
+        print("rq: an estimate over %s needs a one-line reason: --why \"...\" (film reviews the reasons)"
+              % fmt_duration(WHY_OVER), file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    changes = {"estimate": seconds}
+    if why:
+        changes["why"] = why
+    new = update_job(job["id"], only_if=lambda j: j["status"] not in TERMINAL, **changes)
+    if not new:
         sys.exit("rq: %s has just ended" % job["id"])
-    print("rq: %s is expected to take %s" % (job["id"], fmt_duration(seconds)))
+    if why:
+        log_overrun("reason", new, why=why, by="rq estimate")
+    print("rq: %s is expected to take %s%s" % (job["id"], fmt_duration(seconds), "" if not new.get("deadline") else
+          "; its deadline stays %s of running (rq extend moves it)" % fmt_duration(new["deadline"])))
 
 
 def cmd_hold(args):
@@ -4290,7 +4607,11 @@ def cmd_status(args):
     if d.get("mem_note") and d["alive"]:
         print("waiting: " + d["mem_note"])
     def seen(j):  # who sees a job: nobody watches it, its session ended, its owner is gone, nobody saw its result
-        marks = ["exclusive"] if j.get("exclusive") else []
+        marks = ["full render"] if j.get("full_render") else ["exclusive"] if j.get("exclusive") else []
+        o = j.get("overrun")
+        if o and j.get("status") not in TERMINAL:
+            marks.append("OVERRUN since %s%s" % (fmt_time(o["at"]), ", cancelled at %s unless extended"
+                                                 % fmt_time(o["cancel_at"]) if o.get("cancel_at") else ""))
         if j.get("held") is not None:
             marks.append("HELD" + (" until %.0f GB are free" % (j["held"] / 1e9) if j["held"] else ""))
         if j.get("owner_alive") is False:
@@ -4604,6 +4925,11 @@ def main():
                            help="first cancel this project's jobs with this name that are still queued or running; "
                                 "a queued one's place in the queue goes to this job")
         if name == "run":
+            r.add_argument("--why", help="one line: what the job does and why it takes this long; needed with an "
+                                         "--estimate over 1h (film reviews the reasons)")
+            r.add_argument("--full-render", action="store_true",
+                           help="a full render (a whole film or cut): exclusive, needs no --why, and is never "
+                                "cancelled for running over time (its overruns are logged)")
             r.add_argument("--exclusive", action="store_true",
                            help="run alone on the machine, for measurements (timing, GPU load) and full renders: it "
                                 "starts once no light job or still runs, and none starts beside it until it ends "
@@ -4650,6 +4976,18 @@ def main():
     e = sub.add_parser("estimate")
     e.add_argument("id")
     e.add_argument("duration")
+    e.add_argument("--why", help="needed to raise an estimate over 1h for a job that gave no reason")
+    x = sub.add_parser("extend", help="let a job run longer than its deadline: rq extend ID 30m --why \"...\"")
+    x.add_argument("id")
+    x.add_argument("duration")
+    x.add_argument("--why", required=True)
+    ov = sub.add_parser("overruns", help="the reasons for long jobs, overruns, extensions and cancels (for review)")
+    ov.add_argument("--since", default="24h", help="24h, 90m, 06:00, 12-28 or '12-28 06:00' (default 24h)")
+    ov.add_argument("--json", action="store_true")
+    es = sub.add_parser("estimates", help="estimates against running times, by project and kind of job")
+    es.add_argument("--days", type=int, default=30)
+    es.add_argument("--project")
+    es.add_argument("--json", action="store_true")
     l = sub.add_parser("log")
     l.add_argument("id")
     l.add_argument("-n", type=int, default=40)
@@ -4667,7 +5005,8 @@ def main():
     if args.cmd in ("wait", "mine", "_supervise"):
         sys.exit({"wait": cmd_wait, "mine": cmd_mine, "_supervise": cmd_supervise}[args.cmd](args))
     {"status": cmd_status, "cancel": cmd_cancel, "pause": cmd_pause,
-     "resume": lambda a: cmd_pause(a, False), "move": cmd_move, "keep": cmd_keep, "hold": cmd_hold, "disk": cmd_disk, "_diskscan": cmd_diskscan, "estimate": cmd_estimate, "log": cmd_log, "daemon": cmd_daemon,
+     "resume": lambda a: cmd_pause(a, False), "move": cmd_move, "keep": cmd_keep, "hold": cmd_hold, "disk": cmd_disk, "_diskscan": cmd_diskscan, "estimate": cmd_estimate,
+     "extend": cmd_extend, "overruns": cmd_overruns, "estimates": cmd_estimates, "log": cmd_log, "daemon": cmd_daemon,
      "start": cmd_start}[args.cmd](args)
 
 

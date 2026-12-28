@@ -189,12 +189,28 @@ prompt, it tells the session which of its jobs no task watches and which results
   - when they stop watching first (the job carries on): 128+n for the signal they got (143 for a TaskStop), 129 if
     the session they reported to ended, 141 if nobody reads their output any more. So 143 alone doesn't tell a
     stopped watcher from a cancelled job: the last line says which;
-  - when nothing was queued: 64 for no `--output` and no `--no-output` (or both), an `--output` rq can't show, or
-    a `--project` that isn't one folder name; 65 for an identical job that is still queued or running and
+  - 76 when the job passed its deadline and keeps running (see "Over-time jobs" below);
+  - when nothing was queued: 64 for no `--output` and no `--no-output` (or both), an `--output` rq can't show,
+    a `--project` that isn't one folder name, an `rq run` without `--estimate`, or an estimate over 1h without
+    `--why` (a full render needs none); 65 for an identical job that is still queued or running and
     unwatched, 69 while an older dispatcher runs; 70 if the job's supervisor could not start. `--detach` exits 0
     once the job is submitted.
-- `--estimate` (e.g. `45m`, `2h30m`) feeds the status page's times; `rq estimate ID 90m` sets it later. Without it,
-  the median of earlier successful runs with the same project and name is used. A job with neither (such as a
+- `--estimate` (e.g. `45m`, `2h30m`) feeds the status page's times and the job's deadline; `rq run` needs it (since
+  2026-12-28), `rq estimate ID 90m` corrects it later. For light jobs and stills without it, the median of earlier
+  successful runs with the same project and name is used.
+- **Over-time jobs** (the user's rule, 2026-12-28, in place of his manual reviews; the CI job timeout pattern):
+  - An estimate over 1h needs a one-line reason, `--why "..."` (on `rq run`, or on `rq estimate` when it raises one
+    past 1h); the status page shows it under the job. A full render (`--full-render`) needs none.
+  - When a job starts, its deadline is its estimate plus half of it (at least 10 min, at most 1 h), in running
+    time, pauses left out. `rq estimate` on a running job doesn't move it; only `rq extend` does.
+  - A job past its deadline keeps running, and its watchers (`rq run`, `rq wait`) print the overrun and exit 76,
+    which wakes their session. It either runs `rq extend ID 30m --why "..."` (that much longer from now) or
+    `rq cancel ID`, then `rq wait ID` again. With neither within 30 min, rq cancels it. A full render is never
+    cancelled; its overrun is logged.
+  - Every reason, overrun, extension and cancel goes into `state/overruns.jsonl`; `rq overruns --since 24h` lists
+    them for film's review. `rq estimates` shows each project's kinds of jobs (names without their commit ids) with
+    their estimates against their running times.
+  - Jobs submitted before the rule have no deadline. A job with neither (such as a
   light job the cap moved into the queue) shows an unknown duration, and the jobs after it show their times as a
   lower bound, `~06:04 + ?`: the known estimates added up.
 - `--project` defaults to the project folder you are in (also the real folder of a project folder that is a
@@ -235,7 +251,8 @@ prompt, it tells the session which of its jobs no task watches and which results
   work only.
 - **Exclusive jobs** (`rq run --exclusive`) are for measurements (render timing, GPU load) that need the machine to
   themselves, and for full renders (a whole film or cut; the user's rule, 2026-11-24, after the Mac hung with a full
-  render and two stills running). One waits in the main queue like any heavy job. Once it is next and nobody has the main turn, no
+  render and two stills running), which go through `rq run --full-render` (exclusive, and never cancelled for running
+  over time). One waits in the main queue like any heavy job. Once it is next and nobody has the main turn, no
   light job or still starts any more, and it starts when the light jobs and stills running then have ended (a
   light job paused with `rq pause` doesn't count; light work outside the queue, at `nice` 10 or more, may run on
   beside it, the user's rule, 2026-11-27). While
@@ -266,8 +283,9 @@ prompt, it tells the session which of its jobs no task watches and which results
 ## Commands
 
 ```
-rq run --name NAME (--output PATH... | --no-output) [--project P] [--estimate 90m] [--detach]
-       [--again | --replace] [--exclusive] -- COMMAND...
+rq run --name NAME (--output PATH... | --no-output) --estimate 90m [--why "..."] [--project P] [--detach]
+       [--again | --replace] [--exclusive | --full-render] -- COMMAND...
+                             (--estimate is required; over 1h it needs --why, except a full render)
 rq light --name NAME (--output PATH... | --no-output) [--project P] [--detach] [--again | --replace] -- COMMAND...
                              (light work: the light queue, one at a time (two while no heavy job runs), at nice 10)
 rq still --name NAME --output PATH... [--project P] [--detach] [--again | --replace] -- COMMAND...
@@ -295,7 +313,10 @@ rq move ID before OTHER      (this queued job goes right before another queued j
 rq move ID queue             (pause a running light job or still, move it to the end of the main queue)
 rq keep ID                   (when the user says so: this light job may run longer than 5 minutes)
 rq keep --match 'P/NAME*' --until 09:00   (the same for the matching jobs until then; --for 10h, --off)
-rq estimate ID 90m           (set or correct a job's expected duration)
+rq estimate ID 90m [--why ".."]  (set or correct a job's expected duration; over 1h it needs a reason)
+rq extend ID 30m --why "..." (a job past its deadline, or about to be: it may run that much longer)
+rq overruns [--since 24h]    (reasons for long jobs, overruns, extensions and cancels, for review; --json)
+rq estimates [--days 30] [--project P]   (estimates against running times, by project and kind of job; --json)
 rq hold ID [--free 30G]      (a queued job keeps its place but doesn't start: until rq hold ID --off, or until
                              that much disk space is free; the jobs behind it go first)
 rq run --mem 40G ...         (the job's memory peak, GiB: it starts only while that plus 10 GiB are available)
