@@ -204,7 +204,11 @@ prompt, it tells the session which of its jobs no task watches and which results
   from a shell script (it reads `$RQ_JOB_ID`; `--id ID` from outside). The page draws the job's bar from it (the
   thin line is its time against its estimate) and `rq status` shows it. From 10% done on, the job's end and the
   queue's times behind it are forecast from its progress (its running time over the share done) instead of its
-  estimate; a report older than 30 min shows as stale and isn't used.
+  estimate; a report older than 30 min shows as stale and isn't used, and so is one at 100% while the job still runs
+  (the estimate, and OVER past it, take over: 12-29, a suite reported 100% while 60 of its parts never started).
+- **Idle jobs**: a running job that keeps no core busy (under 0.05) for 30 min gets an `IDLE` line under it in
+  `rq status`: it waits on something, or it's stuck (12-29: a suite waited 3h20m for an exclusive job queued behind
+  it, which could only start once the suite ended).
 - **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):
   - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
     every main job running declared both, the next job in line that declared both starts beside them, on the

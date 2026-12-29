@@ -159,6 +159,7 @@ MEM_MARGIN = float(os.environ.get("RQ_MEM_MARGIN", 10)) * 2**30
 # paused job keeps its memory, so this is the last resort, not the guard; the guard is the declared --mem.
 CORES_BUDGET = int(os.environ.get("RQ_CORES") or max(1, (os.cpu_count() or 2) - 2))  # 2 left for the sessions
 CORES_OVER, CORES_OVER_FOR = 2, int(os.environ.get("RQ_CORES_OVER_FOR", 600))  # cores past its declaration, how long
+IDLE_CORES, IDLE_SHOW = 0.05, int(os.environ.get("RQ_IDLE_SHOW", 1800))  # a job using no core, from when rq status says so
 MEM_OVER = 1.1  # RSS past this share of a job's --mem counts as using more than it declared
 MEM_STOP = MEM_MARGIN / 2
 # two --gpu jobs side by side only while the GPU's 10 s average stays below this (%) (the user's go, 2026-12-29: "let's
@@ -1125,10 +1126,11 @@ def snapshot():
         t = max(current["eta"], now) if current["eta"] else None
         known = t or now
     besides = [j for j in jobs if j["id"] in {granted(p) for p in GRANTS_BESIDE} and j["status"] not in TERMINAL]
-    cpu, rss = d.get("cpu") or {}, d.get("rss") or {}
+    cpu, rss, idle = d.get("cpu") or {}, d.get("rss") or {}, d.get("idle") or {}
     for job in besides + ([current] if current else []) + light + still:
         job["cores_now"] = cpu.get(job["id"])
         job["rss_now"] = rss.get(job["id"])
+        job["idle_for"] = now - idle[job["id"]] if idle.get(job["id"]) else None
     for job in besides:  # (rq run --cores: beside the main turn's job)
         exp = expected_duration(job, history)
         job["expected"] = exp
@@ -1232,7 +1234,8 @@ def progress_eta(job, now):
     """The job's end forecast from its progress (its running time so far over the share done), or None."""
     p = job.get("progress")
     ran = run_time(job, now) if job.get("started") else None
-    if not p or p["stale"] or not ran or p["frac"] < PROGRESS_FORECAST:
+    if not p or p["stale"] or not ran or p["frac"] < PROGRESS_FORECAST or p["frac"] >= 1:  # (at 100% and still
+        # running, its progress says nothing more about its end: the estimate, and OVER past it, take over)
         return None
     return now + ran * (1 - p["frac"]) / p["frac"]
 
@@ -2593,10 +2596,12 @@ def cores_watch(jobs, state):
     for j in main_running(jobs) + side_running(jobs):  # (every running job: the page shows use against declared)
         if j["status"] != "running" or not j.get("pgid"):
             continue
-        seen = _cpu_seen.setdefault(j["id"], {"at": 0, "cores": None, "over_since": None, "rss": None})
+        seen = _cpu_seen.setdefault(j["id"], {"at": 0, "cores": None, "over_since": None, "rss": None, "idle_since": None})
         if now - seen["at"] < 10:
             continue
         seen["at"], seen["cores"], seen["rss"] = now, round(group_cpu(j["pgid"]), 1), group_rss(j["pgid"])
+        # (a job that keeps no core busy: waiting on something, or stuck; rq status shows it from IDLE_SHOW on)
+        seen["idle_since"] = (seen.get("idle_since") or now) if seen["cores"] < IDLE_CORES else None
         if not j.get("cores") or has_flag(j["id"], "paused"):
             continue
         if seen["cores"] <= j["cores"] + CORES_OVER:
@@ -2613,6 +2618,7 @@ def cores_watch(jobs, state):
                              seen["cores"], j["cores"], fmt_duration(now - seen["over_since"])))
     state["cpu"] = {k: v["cores"] for k, v in _cpu_seen.items() if v["cores"] is not None}
     state["rss"] = {k: v["rss"] for k, v in _cpu_seen.items() if v.get("rss") is not None}
+    state["idle"] = {k: v["idle_since"] for k, v in _cpu_seen.items() if v.get("idle_since")}
     # what the running jobs declared against what they use: a job without --cores counts as the whole machine
     run = [j for j in main_running(jobs) + side_running(jobs) if j["status"] in ("granted", "running")]
     state["declared"] = {
@@ -5047,6 +5053,9 @@ def cmd_status(args):
             "OVER its estimate by %s, so the times below are too early" % fmt_duration(r["elapsed"] - r["expected"])
             if over else "done ~%s" % fmt_time(r["eta"]), progress_words(r.get("progress")),
             "  PAUSED" if r["paused"] else "", seen(r)))
+        if (r.get("idle_for") or 0) >= IDLE_SHOW and not r["paused"]:
+            print("          IDLE: no core busy for %s (waiting on something, or stuck? see rq log %s)" % (
+                fmt_duration(r["idle_for"]), r["id"]))
     for j in snap.get("beside") or []:
         over = j.get("expected") and j.get("elapsed") is not None and j["elapsed"] > j["expected"]
         print("beside:   %s  %s/%s  %s elapsed, expected %s, %s%s; --cores %s%s, --mem %.0fG%s%s%s" % (
