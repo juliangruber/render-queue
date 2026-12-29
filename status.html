@@ -312,14 +312,14 @@ function showMem(m) {
   const G = x => (x / 2**30).toFixed(0);
   const used = Math.max(0, m.total - m.avail), coming = Math.min(m.coming || 0, m.avail), pct = x => Math.min(100, 100 * x / m.total);
   const low = m.left < m.margin;
-  $("mem").innerHTML = `<div class="cores-head"><span class="hero">${G(m.avail)} of ${G(m.total)} GiB</span>
-      <span class="sub">memory available, as macOS judges it (free, inactive and purgeable pages)${low ? " · <b>jobs wait for memory</b>" : ""}</span></div>
-    <div class="meter" role="img" aria-label="memory: ${G(used)} GiB not available, ${G(m.total)} GiB in all"
-      title="not available: what macOS doesn't count as available (wired, active, compressed); the line: the ${G(m.margin)} GiB that stay free">
+  $("mem").innerHTML = `<div class="cores-head"><span class="hero">${G(used)} of ${G(m.total)} GiB</span>
+      <span class="sub">memory used${low ? " · <b>jobs wait for memory</b>" : ""}</span></div>
+    <div class="meter" role="img" aria-label="memory: ${G(used)} GiB used, ${G(m.total)} GiB in all"
+      title="used: what macOS can't hand out now (wired, active, compressed; free, inactive and purgeable pages count as free); the line: a new job starts only while its declared memory keeps usage left of it">
       <div style="width:${pct(used)}%;background:var(--muted)"></div>
       <div style="position:absolute;left:${100 - pct(m.margin)}%;top:0;bottom:0;width:2px;border:none;background:var(--ink);opacity:.5"></div></div>
     ${dc && dc.by_job && dc.by_job.length ? declMeter("mem", m.total) : ""}
-    <div class="legend"><span><span class="sw" style="background:var(--muted)"></span>not available <b>${G(used)}</b></span>${dc && dc.by_job && dc.by_job.length ? '<span><span class="sw decl"></span>lower bar: declared by the running jobs (--mem), filled as far as they hold it</span>' : ""}<span><span class="sw" style="background:var(--ink);opacity:.5;width:2px"></span>the ${G(m.margin)} GiB that stay free</span></div>
+    <div class="legend"><span><span class="sw" style="background:var(--muted)"></span>used <b>${G(used)}</b></span>${dc && dc.by_job && dc.by_job.length ? '<span><span class="sw decl"></span>lower bar: declared by the running jobs (--mem), filled as far as they hold it</span>' : ""}<span><span class="sw" style="background:var(--ink);opacity:.5;width:2px"></span>${G(m.margin)} GiB stay free</span></div>
 `;
 }
 
