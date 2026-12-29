@@ -354,7 +354,7 @@ function showCores(u) {
       <span class="sub">cores used by the projects</span></div>
     <div class="meter" role="img" aria-label="${esc(busy.map(r => r.p + " " + cores(r.cores) + " cores").join(", ") || "no session is using the CPU")}">
       ${order.map(r => `<div data-p="${esc(r.p)}" style="width:${Math.min(100, 100 * r.cores / u.cores)}%;background:${color(r.p)}"></div>`).join("")}</div>${declBar}
-    <div class="legend">${busy.sort((a, b) => (!!a.other - !!b.other) || (b.cores - a.cores)).map(r => `<span><span class="sw" style="background:${color(r.p)}"></span>${esc(r.p)} <b>${cores(r.cores)}</b>${r.low >= r.cores / 2 ? ' <span class="sub">light</span>' : ""}</span>`).join("") || '<span class="sub">no session is using the CPU</span>'}${declBar ? '<span><span class="sw decl"></span>lower bar: declared by the running jobs, filled as far as they use it</span>' : ""}</div>`;
+    <div class="legend">${busy.sort((a, b) => (!!a.other - !!b.other) || (b.cores - a.cores)).map(r => `<span><span class="sw" style="background:${color(r.p)}"></span>${esc(r.p)} <b>${cores(r.cores)}</b>${r.low >= r.cores / 2 ? ' <span class="sub">light</span>' : ""}</span>`).join("") || '<span class="sub">no session is using the CPU</span>'}${declBar ? '<span><span class="sw decl"></span>requested</span>' : ""}</div>`;
   const tip = $("tip");
   $("cores").querySelectorAll(".meter > div").forEach(el => {
     const r = busy.find(x => x.p === el.dataset.p);
