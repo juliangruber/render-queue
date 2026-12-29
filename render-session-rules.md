@@ -98,9 +98,10 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   page tests that render nothing, reading logs and job states, docstring checks, watchers. Everything else stays in
   rq, however short: any render (Blender, Metal or the CPU film chain), encodes, decoding or measuring pictures or
   video, GPU work, bakes and simulations, and numeric work that keeps several cores busy. When unsure, use
-  `rq light`. (At nice 10 it never holds up the queue; at normal priority, work in a project folder that uses more
-  than about one core does.)
-- Never run renders, Blender, ffmpeg or other heavy work outside rq: it holds up the whole queue.
+  `rq light`. (Work outside rq holds up no queue job, but it slows the jobs that run and uses cores the queue counts
+  on, so keep it at nice 10.)
+- Never run renders, Blender, ffmpeg or other heavy work outside rq: rq doesn't wait for it, so it runs into the
+  queue's jobs and skews their timings.
 - Tell the user the job id when you queue a job. `rq status` shows its position and expected times; the status page
   is http://localhost:8642.
 - Don't wait for other sessions, read their transcripts or check their processes: the queue does that.

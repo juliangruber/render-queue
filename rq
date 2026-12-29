@@ -178,7 +178,9 @@ TICK = 2
 QUIET_NICE = 10  # processes at this niceness or more don't block the queue (stills, previews, tests)
 GROUP_HEAVY_CPU = 80  # a project's process group using this much CPU (%) outside the queue blocks it
 LIGHT_CAP = int(os.environ.get("RQ_LIGHT_CAP", 300))  # applies only while other work is active (other_work)  # seconds a light job may run; then it is paused and moved into the queue (rq keep ID exempts it)
-QUIET_WINDOW = int(os.environ.get("RQ_QUIET_WINDOW", 120))  # seconds without outside work before the next job starts (bridges gaps between steps)
+# (work outside the queue holds no job since 12-29, the user's rule: waiting for it guarantees nothing, since outside
+# work may start while a job runs all the same. It is shown, and its cores count against CORES_BUDGET for jobs beside.)
+_outside = {"cores": 0.0}
 TERMINAL = ("done", "failed", "cancelled", "lost")
 RQ_PATH = os.path.realpath(__file__)
 PROTO = 2  # the dispatcher's protocol: 2 = it judges v2 jobs by their owner lock and writes records only by merging
@@ -1106,8 +1108,7 @@ def snapshot():
     for job in light_queued + still_queued:
         job["held"] = hold_of(job["id"]) if on_hold(job) else None
     d = dispatcher_state()
-    # while the queue waits for renders outside it, nobody knows when they end, so start times are unknown
-    t = None if (not current and d.get("alive") and any(not w.get("low") for w in d.get("warnings", []))) else now
+    t = now
     known = t  # all done, at the least: the queue's known estimates added up, skipping the jobs without one
     if current:
         exp = expected_duration(current, history)
@@ -1402,10 +1403,15 @@ def strays(jobs=(), video=None):
     return list(found.values())
 
 
+def outside_cores(state):
+    """The cores heavy work outside the queue keeps busy now (normal priority), for beside_blocker's budget."""
+    _outside["cores"] = sum(w.get("cpu") or 0 for w in state.get("warnings") or [] if not w.get("low")) / 100
+
+
 def describe(found):
     return ", ".join("%s %s%s (%s)%s" % (s["project"], s["what"], " paused" if s["paused"] else "",
                                          "%d processes" % s["count"] if s.get("count", 1) > 1 else "pid %d" % s["pid"],
-                                         " (light, not holding the queue)" if s.get("low") else "")
+                                         " (light)" if s.get("low") else "")
                      for s in found)
 
 
@@ -2523,9 +2529,11 @@ def beside_blocker(running, job):
     if whole:
         return "%s waits: %s holds the whole machine (no --cores and --mem)" % (job["id"], names_of(whole))
     used = sum(j["cores"] for j in running)
-    if used + job["cores"] > CORES_BUDGET:
-        return "%s waits for cores: it needs %d, %s declared %d of %d" % (
-            job["id"], job["cores"], names_of(running), used, CORES_BUDGET)
+    outside = _outside["cores"]  # (heavy work outside the queue, at normal priority, as measured)
+    if used + outside + job["cores"] > CORES_BUDGET:
+        return "%s waits for cores: it needs %d, %s declared %d%s of %d" % (
+            job["id"], job["cores"], names_of(running), used,
+            " and work outside the queue uses %.1f" % outside if outside >= 0.5 else "", CORES_BUDGET)
     if job.get("gpu") and any(j.get("gpu") for j in running):
         util = _gpu_now["util"]
         if util is None or util >= GPU_SHARE_BELOW:
@@ -2554,8 +2562,7 @@ def dispatch_beside(state, jobs, gate):
         return
     queued = queue_order([j for j in jobs.values() if j["status"] == "queued" and not side(j) and waits(j)
                           and not on_hold(j)])
-    if not queued or any(not w.get("low") for w in state.get("warnings") or []) \
-            or time.time() - state.get("outside_seen", 0) < QUIET_WINDOW:
+    if not queued:
         return
     job = queued[0]
     if jobs_running(jobs) >= JOBS_MAX:
@@ -2744,6 +2751,7 @@ def dispatch_main(state, jobs, gate=None):
             note = "%s: granted but not started yet" % grant
     if grant:
         state["warnings"] = strays(ours, video)
+        outside_cores(state)
         state["note"] = note or "running %s" % grant
         dispatch_beside(state, jobs, gate)
         return
@@ -2773,20 +2781,11 @@ def dispatch_main(state, jobs, gate=None):
         state["note"] = "waiting for the processes of %s to end" % ", ".join(stopping)
         return
     found = [w for w in state["warnings"] if not w.get("low")]
+    outside_cores(state)
     if not queued:
-        if found:
-            state["outside_seen"] = time.time()
         now_on = main_running(jobs)
         state["note"] = ("running %s (beside)" % ", ".join(j["id"] for j in now_on) if now_on else "idle") + (
             " (outside the queue: %s)" % describe(found) if found else "")
-        return
-    if found:
-        state["outside_seen"] = time.time()
-        state["note"] = "waiting: %s running outside the queue" % describe(found)
-        return
-    quiet = time.time() - state.get("outside_seen", 0)
-    if quiet < QUIET_WINDOW:
-        state["note"] = "waiting for %d min without outside work (%ds so far)" % (QUIET_WINDOW // 60, quiet)
         return
     job = queued[0]
     if jobs_running(jobs) >= JOBS_MAX:  # (light jobs and stills on borrowed turns: none gets a turn meanwhile)

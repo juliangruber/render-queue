@@ -62,7 +62,7 @@ A Claude Code session in the `render-queue` folder. It runs no renders itself.
    }
    ```
 
-   Their work outside the queue then holds it up even before they queued a job, and the page gives them their colors
+   Their work outside the queue then shows on the page even before they queued a job, and the page gives them their colors
    in name order.
 
 From then on you tell the queue session what to change, and it runs:
@@ -131,7 +131,7 @@ prompt, it tells the session which of its jobs no task watches and which results
   idle session: tell it, or send it any prompt. The status page tags such a job "unwatched" while it runs, and its
   result "unseen" until the session that queued it has it.
 - Watch the status page: what renders now, the queue with expected start and end times, cores per project, the GPU,
-  and work outside the queue that holds it up.
+  and heavy work outside the queue.
 - Click a job under "Recent" to see what it produced: the videos, pictures and frame sequences at the outputs its
   session declared when it queued it.
 - Tell the queue session when you want to change the order or a job: "go for ID", "cancel ID", "let ID run on",
@@ -296,14 +296,13 @@ prompt, it tells the session which of its jobs no task watches and which results
   `rq resume ID`.
 - **Work outside the queue:** a busy or paused Blender or ffmpeg anywhere on the machine, or any other process group
   in a video project's folder (or its Claude Code scratchpad) that uses more than about one core at normal priority,
-  holds up the queue until it has ended, and the status page names it. A video project is one in
+  is shown on the status page and in `rq status`, but holds up no job, not even an exclusive one (the user's rule,
+  2026-12-29: waiting for it guarantees nothing, since outside work may start while a job runs all the same). The
+  cores it keeps busy count against the 16 for jobs side by side. A video project is one in
   `state/sessions.json` or one that has queued a job with rq; other projects' work (a benchmark in a code project,
-  say) doesn't hold the queue. Heavy low-priority work outside rq is shown but doesn't
-  hold the queue. The render sessions run work that renders nothing and isn't computationally heavy (checks, git,
+  say) isn't shown. Heavy low-priority work outside rq is shown too. The render sessions run work that renders nothing and isn't computationally heavy (checks, git,
   tests that render nothing, watchers) off the queue at `nice -n 10`, however long it takes (the user's rule,
-  2026-11-15). Once outside work that held the queue ends, the next job starts after 2 minutes without it
-  (a gap between two steps of a pipeline doesn't let a job in). Right after the dispatcher starts, a job starts at
-  once.
+  2026-11-15).
 
 ## Commands
 
@@ -487,7 +486,6 @@ Click a job under "Recent" (or open `http://localhost:8642/#job=ID`) to see what
 | `RQ_LIGHT_CAP` | `300` | `rq light` | seconds a light job may run before it moves into the queue |
 | `RQ_CANCEL_KILL` | `30` | `rq run`, `rq light` | seconds from `rq cancel` to SIGKILL of a job that still runs |
 | `RQ_STOP_KILL` | `10` | `rq run`, `rq light` | the same after the job's supervisor got SIGTERM |
-| `RQ_QUIET_WINDOW` | `120` | the dispatcher | seconds without outside work before the next job starts |
 | `RQ_SCRATCH_GLOB` | `/private/tmp/claude-UID/` | the dispatcher, `rq run`, `rq light` | where Claude Code keeps this user's scratchpads (where `--output` may point besides the project folder) |
 
 Set `RQ_ROOT`, `RQ_STATE` and (if you change it) `RQ_SCRATCH_GLOB` the same for the queue session, which starts the

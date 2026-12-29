@@ -442,9 +442,9 @@ async function refresh() {
   const hard = w.filter(x => !x.low), soft = w.filter(x => x.low);
   $("outside").innerHTML = w.length ? `<h2>Outside the queue</h2>
     ${hard.length ? `<div class="card warn">${hard.map(line).join("")}
-      <div class="sub">Heavy work at normal priority that wasn't started with rq. ${r ? "" : "The queue waits until it ends."}</div></div>` : ""}
+      <div class="sub">Heavy work at normal priority that wasn't started with rq. The queue doesn't wait for it; its cores count against jobs side by side.</div></div>` : ""}
     ${soft.length ? `<div class="card" style="margin-top:8px">${soft.map(line).join("")}
-      <div class="sub">Light (nice 10 or more): it doesn't hold the queue and yields to queued jobs.</div></div>` : ""}` : "";
+      <div class="sub">Light (nice 10 or more): it yields to queued jobs.</div></div>` : ""}` : "";
 
   $("queue").innerHTML = s.queued.length ? `<table><tr><th>#</th><th>Project</th><th>Job</th><th>Tool(s)</th><th class="hide-sm">Queued</th>
     <th>Expected</th><th>Start</th><th>Done</th></tr>${s.queued.map((j, i) => `<tr><td class="num">${i + 1}</td>
