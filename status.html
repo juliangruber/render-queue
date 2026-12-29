@@ -334,7 +334,7 @@ function showMem(m) {
       <div style="width:${pct(used)}%;background:var(--muted)"></div>
       <div style="position:absolute;left:${100 - pct(m.margin)}%;top:0;bottom:0;width:2px;border:none;background:var(--ink);opacity:.5"></div></div>
     ${dc && dc.by_job && dc.by_job.length ? declMeter("mem", m.total) : ""}
-    <div class="legend"><span><span class="sw" style="background:var(--muted)"></span>used <b>${G(used)}</b></span>${dc && dc.by_job && dc.by_job.length ? '<span><span class="sw decl"></span>lower bar: declared by the running jobs (--mem), filled as far as they hold it</span>' : ""}<span><span class="sw" style="background:var(--ink);opacity:.5;width:2px"></span>${G(m.margin)} GiB stay free</span></div>
+    <div class="legend"><span><span class="sw" style="background:var(--muted)"></span>used <b>${G(used)}</b></span>${dc && dc.by_job && dc.by_job.length ? '<span><span class="sw decl"></span>requested</span>' : ""}<span><span class="sw" style="background:var(--ink);opacity:.5;width:2px"></span>${G(m.margin)} GiB stay free</span></div>
 `;
 }
 
