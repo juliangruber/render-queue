@@ -72,6 +72,12 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dmeter > .d.whole { background: repeating-linear-gradient(45deg, var(--s0) 0 3px, transparent 3px 7px) !important; }
 .dmeter > .d.over { outline: 2px solid var(--bad); outline-offset: -2px; }
 .legend span.sw.decl { background: linear-gradient(90deg, var(--muted) 50%, var(--bar) 50%); outline: 1px solid var(--muted); outline-offset: -1px; }
+/* a running job's use: cores and memory against what it declared (else against the machine) */
+.use { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 10px; align-items: center; font-size: 12px; margin: 10px 0 4px; }
+.use .ub { height: 6px; background: var(--bar); border-radius: 3px; overflow: hidden; }
+.use .ub > div { height: 100%; transition: width .5s; }
+.use .ut { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.use .ut b { color: var(--ink); font-weight: 600; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; }
 .legend span.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .legend b { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -265,16 +271,25 @@ const jobLogos = j => toolLogos(j) || programLogo(j);
 // project keeps its color while the page is open
 const SLOTS = [];
 const gib = b => b >= 10 * 2**30 ? (b / 2**30).toFixed(0) : (b / 2**30).toFixed(1);
-// a running job's use against what it declared (rq run --cores --mem): "1.0 of 2 cores · 21 of 42 GiB"
+// a running job's cores and memory, as bars: against what it declared (rq run --cores --mem), else against the machine
+const useBars = j => {
+  if (j.cores_now == null && j.rss_now == null) return "";
+  const side = j.kind === "light" || j.kind === "still";
+  const machineCores = (lastUsage || {}).cores, machineMem = (lastMem || {}).total;
+  const row = (label, now, decl, machine, fmt, over) => {
+    if (now == null) return "";
+    const of = decl || machine;
+    const pct = of ? Math.min(100, 100 * now / of) : 0;
+    return `<span class="sub">${label}</span><div class="ub" title="${decl ? "of what it declared" : "of the whole machine (it declared nothing)"}"><div style="width:${pct}%;background:${over ? "var(--bad)" : color(j.project)}"></div></div>
+      <span class="ut"><b>${fmt(now)}</b> of ${of ? fmt(of) : "?"}${decl ? " declared" : side ? "" : ", none declared"}</span>`;
+  };
+  return `<div class="use">${row("CPU", j.cores_now, j.cores, machineCores, x => `${cores(x)} core${x === 1 ? "" : "s"}`, j.cores && j.cores_now > j.cores + 2)}
+    ${row("Memory", j.rss_now, j.mem, machineMem, x => `${gib(x)} GiB`, j.mem && j.rss_now > j.mem * 1.1)}</div>`;
+};
 const useTag = j => {
-  if (j.cores_now == null && j.rss_now == null && !j.cores && !j.mem) return "";
-  const c = j.cores_now != null ? (j.cores ? `${j.cores_now.toFixed(1)} of ${j.cores} core${j.cores > 1 ? "s" : ""}` : `${j.cores_now.toFixed(1)} cores`)
-    : j.cores ? `${j.cores} core${j.cores > 1 ? "s" : ""} declared` : "";
-  const m = j.rss_now != null ? (j.mem ? `${gib(j.rss_now)} of ${gib(j.mem)} GiB` : `${gib(j.rss_now)} GiB`) : j.mem ? `${gib(j.mem)} GiB declared` : "";
-  const over = (j.cores && j.cores_now > j.cores + 2) || (j.mem && j.rss_now > j.mem * 1.1);
-  const title = j.cores ? "in use now, of what it declared (rq run --cores --mem); it shares the machine with jobs that declared theirs"
-    : (j.kind === "light" || j.kind === "still") ? `in use now${j.mem ? ", of its --mem" : ""}` : `in use now; it declared no --cores${j.mem ? "" : " or --mem"}, so it holds the whole machine`;
-  return ` <span class="tag${over ? " failed" : ""}" title="${title}">${[c, m].filter(Boolean).join(" · ")}${j.gpu ? " · gpu" : ""}${!j.cores && !(j.kind === "light" || j.kind === "still") ? " · whole machine" : ""}</span>`;
+  const side = j.kind === "light" || j.kind === "still";
+  return (j.gpu ? ` <span class="tag" title="rq run --gpu: it loads the GPU">gpu</span>` : "")
+    + (!j.cores && !side && (j.cores_now != null || j.rss_now != null) ? ` <span class="tag" title="it declared no --cores and --mem, so nothing runs beside it">whole machine</span>` : "");
 };
 const color = p => SLOTS.includes(p) ? `var(--s${SLOTS.indexOf(p) % 8 + 1})` : "var(--s0)";  // others and unknown: gray
 const cores = n => n >= 10 ? n.toFixed(0) : n.toFixed(1);
@@ -287,7 +302,7 @@ function showGpu(g) {
       <div style="width:${Math.min(100, g.util)}%;background:var(--muted)"></div></div>`;
 }
 
-let lastDeclared = null;
+let lastDeclared = null, lastUsage = null, lastMem = null;
 // the lower bar: one segment per running job, as wide as it declared (a main job without --cores: the rest of the
 // machine, hatched; a light job or still without a declaration: what it uses), filled as far as it uses it now
 function declMeter(what, total) {
@@ -365,6 +380,8 @@ async function refresh() {
     : `<span class="dot off"></span>dispatcher not running`;
   favicon(!!(s.running || (s.light || []).length || (s.still || []).length));
   lastDeclared = d.declared || null;
+  lastUsage = d.usage || null;
+  lastMem = d.mem || null;
   showCores(d.usage);
   showGpu(d.gpu);
   showMem(d.mem);
@@ -398,7 +415,7 @@ async function refresh() {
     return `<div class="card">
       <div class="row"><span class="proj">${esc(r.project)}</span><span class="name">${esc(r.name)}</span>${jobLogos(r)}
         ${r.paused ? '<span class="tag paused">paused</span>' : ""}${exTag(r)}${seenTags(r)}</div>
-      ${progBar(r, pct, over)}
+      ${progBar(r, pct, over)}${useBars(r)}
       <div class="row sub">${r.progress ? `<span><b>${progText(r.progress)}</b></span>` : ""}<span>started ${t(r.started)}</span><span>${dur(r.elapsed)} elapsed</span>
         <span>expected ${dur(r.expected)}</span><span>${r.eta_from === "progress" ? `done ~${day(r.eta)} by its progress` : r.eta ? (over ? "overdue since " : "done ~") + day(r.eta) : "no estimate"}</span></div>
       ${programText(r)}</div>`;
@@ -407,7 +424,7 @@ async function refresh() {
   const lightCard = j => `<div class="card" style="margin-top:8px">
       <div class="row"><span class="proj">${esc(j.project)}</span><span class="name">${esc(j.name)}</span>${jobLogos(j)}
         <span class="tag">${j.kind === "still" ? "still" : "light"}</span>${useTag(j)}${seenTags(j)}</div>
-      ${j.progress ? progBar(j, 0, false) : ""}
+      ${j.progress ? progBar(j, 0, false) : ""}${useBars(j)}
       <div class="row sub" style="margin-top:6px">${j.progress ? `<span><b>${progText(j.progress)}</b></span>` : ""}<span>started ${t(j.started || j.submitted)}</span><span>${dur(j.elapsed)} elapsed</span>${j.eta_from === "progress" ? `<span>done ~${day(j.eta)} by its progress</span>` : ""}</div>
       ${programText(j)}</div>`;
   // rq pause --yield: a job stopped with its memory, its main turn given to the queue until it takes it back
