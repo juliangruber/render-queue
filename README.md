@@ -211,7 +211,10 @@ prompt, it tells the session which of its jobs no task watches and which results
   it, which could only start once the suite ended).
 - **What a job used**: every running job's cores (sampled every 10 s) and resident memory are kept in its record as
   `used`, and `rq status` shows them on its line under recent: "used 3.2 cores, peak 7.9, memory peak 12.0 GiB".
-  Declare `--cores` and `--mem` for its next runs from these figures. rq counts the job's process group and every
+  The memory peak is also floored by the kernel's count at the job's end (`rss_exit`, the largest ru_maxrss of its
+  waited-for processes), since 10 s samples miss a spike of a few seconds (12-30: a package test peaked at 42.8 GB
+  for part of its 11 s, and rq's samples recorded 6.2 GiB). Declare `--cores` and `--mem` for its next runs from
+  these figures. rq counts the job's process group and every
   descendant, also one that started a session of its own (12-30: a suite runner's parts did, and read 0 cores); the
   IDLE line, the cores and memory checks and the page count the same processes.
 - **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):

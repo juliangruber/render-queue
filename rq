@@ -2662,13 +2662,30 @@ def note_used(job, seen, now):
         update_job(job["id"], only_if=lambda r: r["status"] == "running", used=dict(used))
 
 
+def children_maxrss():
+    """The largest resident memory any process of the job's tree reached, by the kernel's count (ru_maxrss of the
+    waited-for children, the supervisor's only other child caffeinate being tiny), in bytes; None if unknown. The
+    10 s samples miss a spike of a few seconds, so this is the floor of the recorded peak. A part that left the tree
+    (reparented to launchd, never waited for here) is not in it."""
+    try:
+        v = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    except (OSError, ValueError):
+        return None
+    return v if sys.platform == "darwin" else v * 1024  # (bytes on macOS, KiB on Linux)
+
+
+def rss_peak(job):
+    """A job's memory peak: the larger of rq's samples and the kernel's count at its end (rss_exit)."""
+    return max((job.get("used") or {}).get("rss_peak") or 0, job.get("rss_exit") or 0)
+
+
 def fmt_used(job):
-    """ "used 3.2 cores, peak 7.9, memory peak 12.0 GiB" from a job's record, or "" before its first minute."""
+    """ "used 3.2 cores, peak 7.9, memory peak 12.0 GiB" from a job's record, or "" before its first sample."""
     u = job.get("used") or {}
-    if not u.get("samples"):
-        return ""
+    if not u.get("samples"):  # (ended before its first sample: the kernel's count alone)
+        return "memory peak %.1f GiB" % (job["rss_exit"] / 2 ** 30) if job.get("rss_exit") else ""
     return "used %.1f cores, peak %.1f, memory peak %.1f GiB" % (
-        u["cores_sum"] / u["samples"], u["cores_peak"], u["rss_peak"] / 2 ** 30)
+        u["cores_sum"] / u["samples"], u["cores_peak"], rss_peak(job) / 2 ** 30)
 
 
 def cores_watch(jobs, state):
@@ -4567,7 +4584,8 @@ class Supervisor:
             status = "failed"
             if self.stop_seen:
                 reason = "interrupted: its rq supervisor got %s" % signal_name(self.stop_seen[1])
-        self.finish(status, exit=code, finished=end, ran=lambda j: run_time(j, end), reason=reason)
+        self.finish(status, exit=code, finished=end, ran=lambda j: run_time(j, end), reason=reason,
+                    rss_exit=children_maxrss())
 
     def check(self, pgid):
         now = time.time()
