@@ -501,13 +501,49 @@ def mem_available():
         return None
 
 
+_ps_table = {"at": 0.0, "rows": []}
+
+
+def ps_table():
+    """Every process as (pid, ppid, pgid, %cpu, rss bytes), read at most once a second."""
+    now = time.time()
+    if now - _ps_table["at"] >= 1:
+        rows = []
+        try:
+            out = subprocess.run(["ps", "-Ao", "pid=,ppid=,pgid=,%cpu=,rss="], capture_output=True, text=True).stdout
+        except OSError:
+            out = ""
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) == 5:
+                try:
+                    rows.append((int(f[0]), int(f[1]), int(f[2]), float(f[3]), int(f[4]) * 1024))
+                except ValueError:
+                    pass
+        _ps_table.update(at=now, rows=rows)
+    return _ps_table["rows"]
+
+
+def group_procs(pgid):
+    """A job's processes: its process group and every descendant of it, also those that left the group for a
+    session of their own (12-30: bund's suite runner starts each part with start_new_session, and rq saw 0 cores)."""
+    rows = ps_table()
+    kids = {}
+    for r in rows:
+        kids.setdefault(r[1], []).append(r)
+    found = {r[0]: r for r in rows if r[2] == pgid}
+    todo = list(found)
+    while todo:
+        for r in kids.get(todo.pop(), []):
+            if r[0] not in found:
+                found[r[0]] = r
+                todo.append(r[0])
+    return list(found.values())
+
+
 def group_rss(pgid):
-    """The resident memory of a process group, in bytes."""
-    try:
-        out = subprocess.run(["ps", "-g", str(pgid), "-o", "rss="], capture_output=True, text=True).stdout
-    except OSError:
-        return 0
-    return sum(int(x) for x in out.split() if x.isdigit()) * 1024
+    """The resident memory of a job's processes (group_procs), in bytes."""
+    return sum(r[4] for r in group_procs(pgid))
 
 
 def mem_gate(jobs):
@@ -2502,12 +2538,8 @@ def job_note(job_id, text):
 
 
 def group_cpu(pgid):
-    """The CPU cores a process group keeps busy now (ps %cpu summed, 100 a core)."""
-    try:
-        out = subprocess.run(["ps", "-g", str(pgid), "-o", "%cpu="], capture_output=True, text=True).stdout
-    except OSError:
-        return 0.0
-    return sum(float(x) for x in out.split() if re.fullmatch(r"[\d.]+", x)) / 100
+    """The CPU cores a job's processes (group_procs) keep busy now (ps %cpu summed, 100 a core)."""
+    return sum(r[3] for r in group_procs(pgid)) / 100
 
 
 def mem_over(job):
