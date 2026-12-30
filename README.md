@@ -209,6 +209,9 @@ prompt, it tells the session which of its jobs no task watches and which results
 - **Idle jobs**: a running job that keeps no core busy (under 0.05) for 30 min gets an `IDLE` line under it in
   `rq status`: it waits on something, or it's stuck (12-29: a suite waited 3h20m for an exclusive job queued behind
   it, which could only start once the suite ended).
+- **What a job used**: every running job's cores (sampled every 10 s) and resident memory are kept in its record as
+  `used`, and `rq status` shows them on its line under recent: "used 3.2 cores, peak 7.9, memory peak 12.0 GiB".
+  Declare `--cores` and `--mem` for its next runs from these figures.
 - **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):
   - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
     every main job running declared both, the next job in line that declared both starts beside them, on the

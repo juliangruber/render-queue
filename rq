@@ -2594,12 +2594,43 @@ def dispatch_beside(state, jobs, gate):
 _cpu_seen = {}  # job id -> {"at", "cores", "over_since"}
 
 
+def note_used(job, seen, now):
+    """What a running job uses, for sessions to declare its --cores and --mem from: the average and the peak of the
+    cores it keeps busy (10 s samples) and its peak resident memory, kept in its record as "used" (written once a
+    minute, and picked up again after a dispatcher restart)."""
+    used = seen.get("used")
+    if used is None:
+        used = seen["used"] = dict(job.get("used") or {"samples": 0, "cores_sum": 0.0, "cores_peak": 0.0,
+                                                       "rss_peak": 0})
+        seen["used_saved"] = now
+    if has_flag(job["id"], "paused"):
+        return
+    used["samples"] += 1
+    used["cores_sum"] = round(used["cores_sum"] + seen["cores"], 1)
+    used["cores_peak"] = max(used["cores_peak"], seen["cores"])
+    used["rss_peak"] = max(used["rss_peak"], seen["rss"] or 0)
+    if now - seen["used_saved"] >= 60:
+        seen["used_saved"] = now
+        update_job(job["id"], only_if=lambda r: r["status"] == "running", used=dict(used))
+
+
+def fmt_used(job):
+    """ "used 3.2 cores, peak 7.9, memory peak 12.0 GiB" from a job's record, or "" before its first minute."""
+    u = job.get("used") or {}
+    if not u.get("samples"):
+        return ""
+    return "used %.1f cores, peak %.1f, memory peak %.1f GiB" % (
+        u["cores_sum"] / u["samples"], u["cores_peak"], u["rss_peak"] / 2 ** 30)
+
+
 def cores_watch(jobs, state):
     """Every 10 s: the cores each main job with --cores keeps busy. One past its declaration by CORES_OVER for
     CORES_OVER_FOR gets cores_over (no job starts beside it until it ends) and a line in its log."""
     now = time.time()
     for jid in [i for i in _cpu_seen if (jobs.get(i) or {}).get("status") != "running"]:
-        _cpu_seen.pop(jid)
+        gone = _cpu_seen.pop(jid)
+        if (gone.get("used") or {}).get("samples"):  # (its last minute, and jobs shorter than one)
+            update_job(jid, used=dict(gone["used"]))
     for j in main_running(jobs) + side_running(jobs):  # (every running job: the page shows use against declared)
         if j["status"] != "running" or not j.get("pgid"):
             continue
@@ -2607,6 +2638,7 @@ def cores_watch(jobs, state):
         if now - seen["at"] < 10:
             continue
         seen["at"], seen["cores"], seen["rss"] = now, round(group_cpu(j["pgid"]), 1), group_rss(j["pgid"])
+        note_used(j, seen, now)
         # (a job that keeps no core busy: waiting on something, or stuck; rq status shows it from IDLE_SHOW on)
         seen["idle_since"] = (seen.get("idle_since") or now) if seen["cores"] < IDLE_CORES else None
         if not j.get("cores") or has_flag(j["id"], "paused"):
@@ -5111,8 +5143,10 @@ def cmd_status(args):
                                                      "%d of them had started" % ran if ran else "all while queued"))
                 continue
             took = fmt_duration(j["took"]) if j.get("took") is not None else "-"  # running time, without pauses
-            print("  %s  %-9s %s/%s  %s%s%s" % (fmt_time(j.get("finished")), j["status"], j["project"], j["name"], took,
-                                             "  (%s)" % j["reason"] if j.get("reason") else "", seen(j)))
+            used = fmt_used(j)
+            print("  %s  %-9s %s/%s  %s%s%s%s" % (fmt_time(j.get("finished")), j["status"], j["project"], j["name"],
+                                               took, "  (%s)" % j["reason"] if j.get("reason") else "",
+                                               "  %s" % used if used else "", seen(j)))
     if snap["unseen"]:
         print("\nunseen: they ended while no task watched them, and no session has their result yet (the session "
               "that queued one gets it with %s):" % rq_cmd("wait", "ID"))
