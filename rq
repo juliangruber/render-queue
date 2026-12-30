@@ -126,12 +126,15 @@ side = lambda j: j.get("kind") in SIDE  # a light job or a still, not (or no lon
 # the turn files a job of a kind may get: the main queue's, a side queue's, and the light queue's second
 SLOTS = {"light": [GRANT_LIGHT, GRANT_LIGHT_2], "still": [GRANT_STILL] + GRANTS_STILL_MORE}
 # any_slot a supervisor must have written for a turn past a queue's first: 2 knows the stills' further turns, 3 the
-# main queue's beside turn
+# main queue's first beside turn, 4 its further ones
 SLOT_NEEDS = {"light": 1, "still": 2}
 # the main queue's turns beside its first, for jobs that declare their cores and memory (rq run --cores N --mem SIZE;
 # the user's rule, 2026-12-29: a single-core suite shouldn't hold the whole machine for hours)
-GRANTS_BESIDE = [os.path.join(STATE, "grant-beside")]  # one: JOBS_MAX leaves the light queue a turn
+# the first counts against JOBS_MAX like any turn; the further ones (the user's rule, 2026-12-30: declared 1 core jobs
+# waited behind the 3 job limit while 15 cores sat idle) go only to declared jobs, up to JOBS_MAX_DECLARED in all
+GRANTS_BESIDE = [os.path.join(STATE, n) for n in ("grant-beside", "grant-beside-2", "grant-beside-3")]
 JOBS_MAX = 3  # jobs at a time in all queues together, borrowed turns included (the user's rule, 2026-11-22)
+JOBS_MAX_DECLARED = 5  # ... and with the further beside turns, which only declared jobs get (2026-12-30)
 turn_paths = lambda kind: SLOTS.get(kind, [GRANT] + GRANTS_BESIDE)
 ORDER = os.path.join(STATE, "order.json")
 # a job's own progress (the user's wish, 2026-12-29): the job writes "37/120 part q7" or "31% part q7" into
@@ -2263,8 +2266,16 @@ def side_running(jobs):
 
 def jobs_running(jobs):
     """How many jobs run (or are granted) in all queues: the job with the main turn, and the light jobs and stills
-    side_running counts. JOBS_MAX caps it: a queue's own turn, too, waits while borrowed turns fill it."""
+    side_running counts. JOBS_MAX_DECLARED caps it."""
     return len(main_running(jobs)) + len(side_running(jobs))
+
+
+def jobs_capped(jobs):
+    """The jobs that count against JOBS_MAX: all of jobs_running but those on the further beside turns (declared
+    jobs, 2026-12-30). A queue's own turn, too, waits while borrowed turns fill it."""
+    extra = sum(1 for p in GRANTS_BESIDE[1:] if (jobs.get(granted(p) or "") or {"status": "gone"})["status"]
+                not in TERMINAL + ("gone",))
+    return jobs_running(jobs) - extra
 
 
 def main_running(jobs):
@@ -2336,7 +2347,7 @@ def dispatch_side(jobs, kind, hold=False, gate=None, state=None):
         empty = lambda of: not any(of(j) and j["status"] in ("queued", "granted", "running") for j in jobs.values())
         room = 1 + (not main and empty(lambda j: not side(j))) \
             + ((1 if main else len(SLOTS["light"])) if empty(lambda j: j.get("kind") == "light") else 0)
-    room = min(room, len(busy) + JOBS_MAX - jobs_running(jobs))
+    room = min(room, len(busy) + JOBS_MAX - jobs_capped(jobs))
     if len(busy) >= room:
         return
     waiting = queue_order([j for j in jobs.values() if j.get("kind") == kind and j["status"] == "queued"
@@ -2589,16 +2600,21 @@ def dispatch_beside(state, jobs, gate):
     starts beside them if beside_blocker finds nothing and its memory fits (mem_waits). Strictly in queue order: a
     job first in line that can't start beside keeps everything behind it waiting, as on the main turn."""
     running = main_running(jobs)
-    path = next((p for p in GRANTS_BESIDE if not granted(p)), None)
-    if not running or not path:
+    free = [p for p in GRANTS_BESIDE if not granted(p)]
+    if not running or not free:
         return
     queued = queue_order([j for j in jobs.values() if j["status"] == "queued" and not side(j) and waits(j)
                           and not on_hold(j)])
     if not queued:
         return
     job = queued[0]
-    if jobs_running(jobs) >= JOBS_MAX:
-        state["beside"] = "%s waits for a light job or still to end (%d jobs at a time)" % (job["id"], JOBS_MAX)
+    # the first beside turn counts against JOBS_MAX; a further one only against JOBS_MAX_DECLARED, and only for a
+    # supervisor that looks for it (any_slot 4)
+    path = GRANTS_BESIDE[0] if GRANTS_BESIDE[0] in free and jobs_capped(jobs) < JOBS_MAX else next(
+        (p for p in free if p != GRANTS_BESIDE[0] and (job.get("any_slot") or 0) >= 4), None)
+    if not path or jobs_running(jobs) >= JOBS_MAX_DECLARED:
+        state["beside"] = "%s waits for a job to end (%d jobs at a time, %d with jobs beside that declared cores " \
+            "and memory)" % (job["id"], JOBS_MAX, JOBS_MAX_DECLARED)
         return
     why = beside_blocker(running, job)
     if not why and (job.get("any_slot") or 0) < 3:  # (its rq supervisor, older, looks only at the main turn)
@@ -2823,7 +2839,7 @@ def dispatch_main(state, jobs, gate=None):
     if back:  # rq resume of a job rq pause --yield paused: it takes the main turn back first, ahead of the queue
         job = back[0]
         state["warnings"] = strays(ours, video)
-        if jobs_running(jobs) >= JOBS_MAX:
+        if jobs_capped(jobs) >= JOBS_MAX:
             state["note"] = "%s waits for a light job or still to end to take its turn back" % job["id"]
             return
         if main_running(jobs) and job.get("exclusive"):
@@ -2852,7 +2868,7 @@ def dispatch_main(state, jobs, gate=None):
             " (outside the queue: %s)" % describe(found) if found else "")
         return
     job = queued[0]
-    if jobs_running(jobs) >= JOBS_MAX:  # (light jobs and stills on borrowed turns: none gets a turn meanwhile)
+    if jobs_capped(jobs) >= JOBS_MAX:  # (light jobs and stills on borrowed turns: none gets a turn meanwhile)
         state["note"] = "%s waits for a light job or still to end (%d jobs at a time)" % (job["id"], JOBS_MAX)
         return
     if job.get("exclusive"):  # alone in the queue: the light jobs and stills end first (light work outside rq may run)
@@ -4405,10 +4421,10 @@ def cmd_supervise(args):
     me = {"pid": os.getpid(), "start": proc_start(os.getpid())}
     # any_slot: this supervisor (and its waiter) look at every turn file of the job's kind, see dispatch_side
     if args.waited:  # the job's owner already: this very process (an exec keeps the pid)
-        job = update_job(job_id, only_if=lambda j: (j.get("owner") or {}).get("pid") == os.getpid(), any_slot=3)
+        job = update_job(job_id, only_if=lambda j: (j.get("owner") or {}).get("pid") == os.getpid(), any_slot=4)
     else:  # (the dispatcher may have granted it already: it can do that as soon as the record exists)
         job = update_job(job_id, only_if=lambda j: (j.get("v") or 1) >= 2 and j["status"] in ("queued", "granted")
-                         and not j.get("owner"), owner=me, client_pid=os.getpid(), any_slot=3)
+                         and not j.get("owner"), owner=me, client_pid=os.getpid(), any_slot=4)
     if not job:
         say("rq supervisor of %s: not starting, the job is %s" % (job_id, (load_job(job_id) or {}).get("status")))
         sup.release()

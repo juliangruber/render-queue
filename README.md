@@ -218,8 +218,10 @@ prompt, it tells the session which of its jobs no task watches and which results
   - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
     every main job running declared both, the next job in line that declared both starts beside them, on the
     beside turn, if their cores add up to at most 16 (the machine's 18 less 2 for the sessions), two declare `--gpu` only while the
-    GPU is under 50% busy (10 s average; the user's go, 12-29, to be adjusted if it leads to failures), and its memory fits with the 10 GiB margin. With the 3 jobs at a time, two main jobs run at
-    most, so the light queue keeps a turn.
+    GPU is under 50% busy (10 s average; the user's go, 12-29, to be adjusted if it leads to failures), and its memory fits with the 10 GiB margin. With the 3 jobs at a time, the main
+    job and one beside it count, so the light queue keeps a turn; up to two more declared jobs start beside them on
+    further beside turns, to 5 jobs at a time in all (the user's go, 2026-12-30: declared 1 core jobs waited behind
+    the 3 job limit while 15 cores sat idle). A job whose rq is from before 12-30 takes only the first beside turn.
   - A job that declared nothing holds the whole machine, as before: nothing starts beside it, and it waits for the
     jobs side by side to end. Strictly in queue order: nothing behind it passes it. Exclusive jobs and full renders
     never share.
@@ -274,7 +276,8 @@ prompt, it tells the session which of its jobs no task watches and which results
   and the light job, at `nice -n 10`, so a still renders even while the light queue is busy with tests, encodes or
   analyses. Stills borrow the turns of the other queues while those are empty: one more while the main queue has
   nothing running or queued, and the light queue's (one next to a heavy job, two without) while it has none, but
-  never more than three jobs at a time in all queues together (the user's rule, 2026-11-22): while borrowed turns
+  never more than three jobs at a time in all queues together (the user's rule, 2026-11-22; declared jobs on the further
+  beside turns don't count against it, up to 5 in all, see Jobs side by side): while borrowed turns
   fill them, a job that gets its queue's own turn (a heavy job too) waits for one to end. A still that started on a borrowed turn runs on when work
   comes to that queue. A still writes pictures (a picture, a frame pattern or a folder of pictures): it needs `--output`, and
   rq refuses `--no-output` and a video file (exit 64). Stills have no time limit: the 5 minute cap below is for light
