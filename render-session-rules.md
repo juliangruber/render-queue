@@ -133,7 +133,8 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   ("used 1.0 cores, peak 1.2, memory peak 3.1 GiB"): declare from that. Add `--gpu` if it loads the GPU: a second `--gpu` job starts beside one only while the GPU is under 50% busy. A job without `--cores` holds the whole machine, as
   before. Declare honestly: a job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than its
   `--mem`, stops others from starting beside it, and below 5 GiB available rq pauses it. Timing measurements stay
-  `--exclusive`.
+  `--exclusive`. Inside the job, `$RQ_CORES` and `$RQ_MEM_GIB` hold what it declared (unset if it did not): size its
+  parallelism from them (a runner's width, Blender's `-t`).
 - Each step cleans up after itself (the user's rule, 2026-12-27, for every project; free disk went from 350 GiB to
   95 in five days):
   - Every job or step names its scratch (the folders it writes only for itself).

@@ -217,6 +217,10 @@ prompt, it tells the session which of its jobs no task watches and which results
   these figures. rq counts the job's process group and every
   descendant, also one that started a session of its own (12-30: a suite runner's parts did, and read 0 cores); the
   IDLE line, the cores and memory checks and the page count the same processes.
+- **What a job declared, in its environment**: rq sets `RQ_CORES` (its `--cores`) and `RQ_MEM_GIB` (its `--mem` in
+  GiB) for a job that declared them, unset otherwise, so a job that sizes its own parallelism (a suite runner's
+  width, Blender's threads) can honour its declaration (gewalt's request, 12-31). As at its start: a later
+  `rq declare` does not reach the running process.
 - **Jobs side by side** (the user's rule, 2026-12-29: a single-core suite held the whole machine for 8 hours):
   - A main queue job that declares its cores and its memory, `rq run --cores N --mem SIZE`, shares the machine. While
     every main job running declared both, the next job in line that declared both starts beside them, on the

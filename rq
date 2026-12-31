@@ -2662,6 +2662,20 @@ def note_used(job, seen, now):
         update_job(job["id"], only_if=lambda r: r["status"] == "running", used=dict(used))
 
 
+def job_env(job, job_id):
+    """A job's environment: the session's, plus its rq id, its progress file, and what it declared, so a job that
+    sizes its own parallelism can honour that: RQ_CORES (--cores) and RQ_MEM_GIB (--mem in GiB), each unset when not
+    declared (as at its start: a later rq declare does not reach a running process)."""
+    env = dict(os.environ, RQ_JOB_ID=job_id, RQ_PROGRESS=progress_path(job_id))
+    for name in ("RQ_CORES", "RQ_MEM_GIB"):  # (never the session's own, from a job that queued this one)
+        env.pop(name, None)
+    if job.get("cores"):
+        env["RQ_CORES"] = "%g" % job["cores"]
+    if job.get("mem"):
+        env["RQ_MEM_GIB"] = "%g" % round(job["mem"] / 2 ** 30, 2)
+    return env
+
+
 def children_maxrss():
     """The largest resident memory any process of the job's tree reached, by the kernel's count (ru_maxrss of the
     waited-for children, the supervisor's only other child caffeinate being tiny), in bytes; None if unknown. The
@@ -4538,7 +4552,7 @@ class Supervisor:
         try:  # its own process group, stdin /dev/null, output into the log, no fd of rq's (the owner lock!)
             self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                          start_new_session=True, close_fds=True,
-                                         env=dict(os.environ, RQ_JOB_ID=self.id, RQ_PROGRESS=progress_path(self.id)))
+                                         env=job_env(job, self.id))
         except OSError as e:
             self.finish("failed", exit=127, reason="could not start the command: %s" % (e.strerror or e))
             return
