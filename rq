@@ -2704,7 +2704,9 @@ def backfill(state, jobs, gate, queued, running):
             continue
         if beside_blocker(running, job) or mem_waits(left, job):
             continue
-        path = free[0] if free[0] == GRANTS_BESIDE[0] and jobs_capped(jobs) < JOBS_MAX else next(
+        # never the last turn under JOBS_MAX: the first job needs it when its time comes (on 01-01 a job that
+        # passed it on the first beside turn kept it waiting 7 minutes with "3 jobs at a time")
+        path = free[0] if free[0] == GRANTS_BESIDE[0] and jobs_capped(jobs) + 1 < JOBS_MAX else next(
             (p for p in free if p != GRANTS_BESIDE[0] and (job.get("any_slot") or 0) >= 4), None)
         if not path:
             continue
