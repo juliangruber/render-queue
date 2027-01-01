@@ -126,12 +126,13 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   `37/120 frame 37` or `3/8 part q22`) into `$RQ_PROGRESS` whenever a unit of work ends, or run
   `rq progress 37/120 "frame 37"` from a shell script. Count what actually takes the time (frames, suite parts
   weighted by their usual times), so that 50% means half the running time.
-- A main queue job that keeps only a few cores busy (a serial suite, a single-threaded proof) declares them:
-  `rq run --cores 1 --mem 8G ...`, its busiest cores and its measured memory peak (both are needed). It then runs
+- Every `rq run` declares its cores and memory, `rq run --cores 4 --mem 16G ...`: its busiest cores and its
+  measured memory peak (both are needed; the user's rule, 2027-01-01), or says `--exclusive` if it must run alone.
+  rq refuses one with neither and lists the last runs of the same kind of job with what they used. It then runs
   beside the next job in line that declared both, while their cores fit in 16 and their memory in what is available
   (the user's rule, 2026-12-29), up to 4 main queue jobs at once (2026-12-30). rq status shows what each job used
-  ("used 1.0 cores, peak 1.2, memory peak 3.1 GiB"): declare from that. Add `--gpu` if it loads the GPU: a second `--gpu` job starts beside one only while the GPU is under 50% busy. A job without `--cores` holds the whole machine, as
-  before. Declare honestly: a job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than its
+  ("used 1.0 cores, peak 1.2, memory peak 3.1 GiB"): declare from that. Add `--gpu` if it loads the GPU: a second `--gpu` job starts beside one only while the GPU is under 50% busy. A job queued before
+  2027-01-01 without `--cores` holds the whole machine. Declare honestly: a job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than its
   `--mem`, stops others from starting beside it, and below 5 GiB available rq pauses it. Timing measurements stay
   `--exclusive`. Inside the job, `$RQ_CORES` and `$RQ_MEM_GIB` hold what it declared (unset if it did not): size its
   parallelism from them (a runner's width, Blender's `-t`).

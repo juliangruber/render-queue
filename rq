@@ -2703,6 +2703,21 @@ def fmt_used(job):
         u["cores_sum"] / u["samples"], u["cores_peak"], rss_peak(job) / 2 ** 30)
 
 
+def past_use(project, name, runs=3):
+    """For rq run's refusal of an undeclared job: what this project's last runs of the same kind of job (names
+    without their commit ids) used, so the session can size --cores and --mem from measurements."""
+    family = name_family(name)
+    seen = sorted((j for j in all_jobs() if j.get("project") == project and not side(j) and j.get("finished")
+                   and name_family(j.get("name")) == family and fmt_used(j)),
+                  key=lambda j: j.get("finished") or 0)[-runs:]
+    if not seen:
+        return ("\nNo earlier run of %s to go by: rq status lists each ended job's \"used N cores, peak N, memory "
+                "peak N GiB\"; round the cores peak up and take the memory peak plus a little." % family)
+    return "\nEarlier runs of %s (round the cores peak up, the memory peak plus a little):\n%s" % (
+        family, "\n".join("  %s  %s  %s" % (time.strftime("%m-%d %H:%M", time.localtime(j["finished"])),
+                                            j.get("name"), fmt_used(j)) for j in reversed(seen)))
+
+
 def cores_watch(jobs, state):
     """Every 10 s: the cores each main job with --cores keeps busy. One past its declaration by CORES_OVER for
     CORES_OVER_FOR gets cores_over (no job starts beside it until it ends) and a line in its log."""
@@ -3816,6 +3831,11 @@ def cmd_run(args):
     if getattr(args, "gpu", False) and not cores:
         print("rq: --gpu goes with --cores (a job without --cores holds the whole machine anyway). Nothing was "
               "queued.", file=sys.stderr)
+        return EXIT_USAGE
+    if args.cmd == "run" and not cores and not exclusive:
+        print("rq: rq run needs --cores N --mem SIZE (the most cores the job keeps busy and its memory peak, so "
+              "jobs can run side by side), or --exclusive for a job that must run alone (timing, GPU load; needs "
+              "--estimate). Nothing was queued.%s" % past_use(project, args.name), file=sys.stderr)
         return EXIT_USAGE
     estimate = parse_duration(args.estimate)
     if args.estimate and not estimate:
@@ -5487,8 +5507,8 @@ def main():
                                 "starts once no light job or still runs, and none starts beside it until it ends "
                                 "(needs --estimate)")
             r.add_argument("--cores", metavar="N", type=int,
-                           help="the most CPU cores the job keeps busy (needs --mem). Jobs that declared both run "
-                                "side by side while their cores fit; one that declared nothing holds the whole machine")
+                           help="the most CPU cores the job keeps busy (needs --mem; rq run needs both, or --exclusive). "
+                                "Jobs that declared both run side by side while their cores fit")
             r.add_argument("--gpu", action="store_true",
                            help="with --cores: the job loads the GPU, so no other --gpu job runs beside it")
         r.add_argument("command", nargs=argparse.REMAINDER)

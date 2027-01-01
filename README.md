@@ -175,10 +175,10 @@ prompt, it tells the session which of its jobs no task watches and which results
   For example:
 
   ```
-  rq run --name final --estimate 2h -o 'renders/final/####.png' -o renders/final.mp4 -- ./render.sh
-  rq run --name shot --estimate 1h -o 'renders/shot/####.png' -- blender -b shot.blend -o '//renders/shot/####' -a
-  rq run --name grade --estimate 20m --output renders/graded/ -- python3 grade.py
-  rq run --name dpx --estimate 30m --output renders/dpx/ -- ./export-dpx.sh
+  rq run --name final --estimate 2h --full-render -o 'renders/final/####.png' -o renders/final.mp4 -- ./render.sh
+  rq run --name shot --estimate 1h --cores 8 --mem 16G --gpu -o 'renders/shot/####.png' -- blender -b shot.blend -t 8 -o '//renders/shot/####' -a
+  rq run --name grade --estimate 20m --cores 4 --mem 8G --output renders/graded/ -- python3 grade.py
+  rq run --name dpx --estimate 30m --cores 2 --mem 4G --output renders/dpx/ -- ./export-dpx.sh
   rq light --name tests --no-output -- python3 -m pytest
   ```
 
@@ -192,7 +192,8 @@ prompt, it tells the session which of its jobs no task watches and which results
     stopped watcher from a cancelled job: the last line says which;
   - 76 when the job passed its deadline and keeps running (see "Over-time jobs" below);
   - when nothing was queued: 64 for no `--output` and no `--no-output` (or both), an `--output` rq can't show,
-    a `--project` that isn't one folder name, an `rq run` without `--estimate`, or an estimate over 1h without
+    a `--project` that isn't one folder name, an `rq run` without `--estimate`, an `rq run` without
+    `--cores` and `--mem` or `--exclusive` (see "Jobs side by side"), or an estimate over 1h without
     `--why` (a full render needs none); 65 for an identical job that is still queued or running and
     unwatched, 69 while an older dispatcher runs; 70 if the job's supervisor could not start. `--detach` exits 0
     once the job is submitted.
@@ -229,7 +230,11 @@ prompt, it tells the session which of its jobs no task watches and which results
     job and one beside it count, so the light queue keeps a turn; up to two more declared jobs start beside them on
     further beside turns, to 5 jobs at a time in all (the user's go, 2026-12-30: declared 1 core jobs waited behind
     the 3 job limit while 15 cores sat idle). A job whose rq is from before 12-30 takes only the first beside turn.
-  - A job that declared nothing holds the whole machine, as before: nothing starts beside it, and it waits for the
+  - `rq run` needs `--cores N --mem SIZE`, or `--exclusive` (or `--full-render`) for a job that must run alone (the
+    user's go, 2027-01-01: undeclared jobs held the whole machine while it sat 60 to 75% idle). The refusal lists
+    the project's last runs of the same kind of job with their measured cores and memory peaks, to size them from.
+    Jobs queued before keep their place as they are, and `rq light` and `rq still` don't need either.
+  - A job that declared nothing (queued before 2027-01-01, or an older rq) holds the whole machine, as before: nothing starts beside it, and it waits for the
     jobs side by side to end. Strictly in queue order: nothing behind it passes it. Exclusive jobs and full renders
     never share.
   - A job that keeps more than its cores plus 2 busy for 10 minutes, or holds more than 110% of its `--mem`, gets a
