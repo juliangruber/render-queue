@@ -35,7 +35,7 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   it writes into, never the project folder or a folder other jobs write to as well (rq refuses the project folder
   itself). For example
   `rq run --name final --estimate 2h -o 'renders/final/####.png' -o renders/final.mp4 -- ./render.sh`, or
-  `rq light --name tests --no-output -- python3 -m pytest`.
+  `rq run --name tests --estimate 2m --cores 2 --mem 4G --no-output -- python3 -m pytest`.
 - The background task only watches the job: live output and the job's exit code. Stopping it (TaskStop, the stop
   button, a timeout), a subagent ending, a session restart, an app restart or an account switch do not stop the
   job. To cancel a job on purpose: `rq cancel ID`. To replace one: `rq run --replace ...` (it cancels this
@@ -77,21 +77,22 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   knob combinations) are several still jobs (queue them with `--detach` and follow them with one `rq wait`); a job
   that renders more than that in one go, or runs checks and tests around its renders (a gate check, a proof
   run), goes through `rq run` as a heavy job, however short.
-  Stills have their own queue, one at a time next to the heavy job and the light job (more at a time while the
-  main or the light queue is empty), at nice 10, so a still renders even while the light queue is busy. At most 3
-  jobs run at a time in all queues together (heavy, light and stills), and up to 5 with main queue jobs that
+  Stills have their own queue, one at a time next to the main queue (more at a time while the main queue is
+  empty), at nice 10. At most 3 jobs run at a time in both queues together, and up to 5 with main queue jobs that
   declared `--cores` and `--mem` (see below). Stills
   have no time limit (one frame may take long). A still needs `--output` for the pictures it writes (a file, a
-  frame pattern or a folder); rq refuses `--no-output` and video files (exit 64): those go through `rq light`.
-- Other light work under 5 minutes (tests that render, previews, short encodes, analyses of pictures) goes through
-  `rq light`, also as a background task: `rq light --name NAME --output previews/shot.mp4 -- COMMAND` (or `--no-output`)
-  Light jobs run one at a time next to the heavy job (two at a time while no heavy job runs), at a lower CPU
-  priority (nice 10), so one may wait for its turn. A light job that runs past 5 minutes while other work is waiting is paused and moved into the
-  queue, and continues when it's its turn.
+  frame pattern or a folder); rq refuses `--no-output` and video files (exit 64): those go through `rq run`.
+- There is no light queue any more (the user's rule, 2027-01-01): short work (tests that render, previews, short
+  encodes, analyses of pictures) goes through `rq run` like everything else, with `--cores`, `--mem` and an honest
+  `--estimate`. A short job doesn't wait behind a longer one that can't start yet: a job further back in line starts
+  at once if its cores and memory fit now and its estimate says it ends before the first job in line could start
+  (backfill). So a good estimate gets a short job going sooner, and one that runs past its estimate stops others
+  from passing the first job until it ends. `rq light` still works, as `rq run` with the estimate defaulting to the
+  median of the project's earlier runs of the job (or 5m); it needs `--cores` and `--mem` too.
 - A measurement that needs the machine to itself (render timing, GPU load) and a full render (a whole film or cut,
   not a section, a shot or a test; the user's rule, 2026-11-24) go through
   `rq run --exclusive --name NAME --estimate 40m ... -- COMMAND` (a full render: `rq run --full-render`, which is
-  exclusive and never cancelled for running over time). It starts once no light job or still runs, and
+  exclusive and never cancelled for running over time). It starts once nothing else and no still runs, and
   none starts beside it until it ends: it holds up everyone else, so use it only for the measuring runs themselves
   (not the renders around them) and for full renders.
 - Work that renders nothing and isn't computationally heavy runs off the queue, directly, at low priority
@@ -99,7 +100,7 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   page tests that render nothing, reading logs and job states, docstring checks, watchers. Everything else stays in
   rq, however short: any render (Blender, Metal or the CPU film chain), encodes, decoding or measuring pictures or
   video, GPU work, bakes and simulations, and numeric work that keeps several cores busy. When unsure, use
-  `rq light`. (Work outside rq holds up no queue job, but it slows the jobs that run and uses cores the queue counts
+  `rq run`. (Work outside rq holds up no queue job, but it slows the jobs that run and uses cores the queue counts
   on, so keep it at nice 10.)
 - Never run renders, Blender, ffmpeg or other heavy work outside rq: rq doesn't wait for it, so it runs into the
   queue's jobs and skews their timings.
@@ -114,10 +115,9 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   costs. The queue session can also hold one of your queued jobs in its place, for example until there is
   enough free disk space for it (`rq hold ID --free 30G`); ask it to.
 - A job that needs a lot of disk space (a film check, a long frame sequence) can wait for it from the start: with
-  `--free 25G` on `rq run`, `rq light` or `rq still` it keeps its place in the queue but starts only once 25 GB are
-  free (jobs behind it may go first meanwhile). `rq status` shows it as "HELD until 25 GB are free". Only the user decides whether a light job may
-  run longer than 5 minutes.
-- A job that takes a lot of memory (a render, a big proof or suite) says so: `--mem 30G` on `rq run`, `rq light` or
+  `--free 25G` on `rq run` or `rq still` it keeps its place in the queue but starts only once 25 GB are
+  free (jobs behind it may go first meanwhile). `rq status` shows it as "HELD until 25 GB are free".
+- A job that takes a lot of memory (a render, a big proof or suite) says so: `--mem 30G` on `rq run` or
   `rq still`, its measured peak in GiB. No job starts while less than 10 GiB of memory would stay available after it
   (the user's rule, 2026-12-27: on 2026-12-21 the Mac ran out with jobs paused beside a big one, stopped answering its
   watchdog and restarted, and every running job was lost). A paused job keeps its memory. `rq status` shows the

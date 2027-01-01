@@ -2617,11 +2617,13 @@ def dispatch_beside(state, jobs, gate):
             "and memory)" % (job["id"], JOBS_MAX, JOBS_MAX_DECLARED)
         return
     why = beside_blocker(running, job)
-    if not why and (job.get("any_slot") or 0) < 3:  # (its rq supervisor, older, looks only at the main turn)
-        why = "%s waits: its rq supervisor is older than the beside turn" % job["id"]
-    if why:
+    if why:  # it keeps its place; a shorter job behind it may start now if it ends before this one could (backfill)
         if job.get("cores"):
             state["beside"] = why
+        backfill(state, jobs, gate, queued, running)
+        return
+    if (job.get("any_slot") or 0) < 3:  # (its rq supervisor, older, looks only at the main turn)
+        state["beside"] = "%s waits: its rq supervisor is older than the beside turn" % job["id"]
         return
     short = mem_waits(gate, job)
     if short:
@@ -2637,6 +2639,86 @@ def dispatch_beside(state, jobs, gate):
     mem_took(gate, job)
     write_json(ORDER, [i for i in (read_json(ORDER, []) or []) if i != job["id"]])
     state["beside"] = "granted %s beside %s" % (job["id"], names_of(running))
+
+
+def fits_later(remaining, job):
+    """Whether the job could start beside the main queue's jobs in remaining, by what they declared alone (the
+    measured checks of beside_blocker, busy cores and the GPU's load, aside): for backfill's shadow time."""
+    if not remaining:
+        return True
+    if job.get("exclusive") or not job.get("cores") or not job.get("mem"):
+        return False
+    if any(not j.get("cores") or not j.get("mem") or j.get("exclusive") for j in remaining):
+        return False
+    if sum(j["cores"] for j in remaining) + job["cores"] > CORES_BUDGET:
+        return False
+    return not (job.get("gpu") and any(j.get("gpu") for j in remaining))
+
+
+def ends_at(job, now):
+    """When a running job should end by its estimate (its paused and queued time left out), or None if it has no
+    estimate or is past it: then nobody knows."""
+    est, ran = job.get("estimate"), run_time(job, now)
+    if not est or ran is None or ran > est:
+        return None
+    return now + est - ran
+
+
+def shadow_time(running, head, now):
+    """The earliest time the job first in line could start, as the running main queue jobs end by their
+    estimates, or None if that depends on a job with no estimate or past it."""
+    ends = []
+    for j in running:
+        t = ends_at(j, now)
+        if t is None:
+            return None
+        ends.append((t, j["id"]))
+    ends.sort()
+    for k in range(len(ends) + 1):
+        gone = {i for _, i in ends[:k]}
+        if fits_later([j for j in running if j["id"] not in gone], head):
+            return ends[k - 1][0] if k else now
+    return None
+
+
+def backfill(state, jobs, gate, queued, running):
+    """The job first in line can't start yet (beside_blocker): the first job behind it, in queue order, that
+    declared --cores and --mem, fits beside what runs now, and ends by its estimate before the first could start
+    (shadow_time) starts now on a beside turn (the user's go, 2027-01-01: short jobs waited behind a suite that
+    didn't fit while the machine sat idle; this replaces the light queue). The first keeps its place and its
+    memory: a job behind it starts only while both fit. One job a tick."""
+    head, now = queued[0], time.time()
+    shadow = shadow_time(running, head, now)
+    if shadow is None or shadow <= now:
+        return
+    free = [p for p in GRANTS_BESIDE if not granted(p)]
+    if not free or jobs_running(jobs) >= JOBS_MAX_DECLARED:
+        return
+    left = dict(gate) if gate else None
+    mem_took(left, head)
+    for job in queued[1:]:
+        if job.get("exclusive") or not job.get("cores") or not job.get("mem") or not job.get("estimate") \
+                or job.get("pgid") or (job.get("any_slot") or 0) < 3:
+            continue
+        if now + job["estimate"] > shadow:
+            continue
+        if beside_blocker(running, job) or mem_waits(left, job):
+            continue
+        path = free[0] if free[0] == GRANTS_BESIDE[0] and jobs_capped(jobs) < JOBS_MAX else next(
+            (p for p in free if p != GRANTS_BESIDE[0] and (job.get("any_slot") or 0) >= 4), None)
+        if not path:
+            continue
+        new = update_job(job["id"], only_if=lambda j: j["status"] == "queued" and not has_flag(j["id"], "cancel"),
+                         status="granted", granted=now, beside=True, backfilled=head["id"])
+        if not new:
+            return
+        give_turn(path, job["id"])
+        jobs[job["id"]] = new
+        mem_took(gate, job)
+        write_json(ORDER, [i for i in (read_json(ORDER, []) or []) if i != job["id"]])
+        state["beside"] = "granted %s ahead of %s: it ends by %s, before %s could start (%s)" % (
+            job["id"], head["id"], fmt_time(now + job["estimate"]), head["id"], fmt_time(shadow))
+        return
 
 
 _cpu_seen = {}  # job id -> {"at", "cores", "over_since"}
@@ -2701,6 +2783,16 @@ def fmt_used(job):
             else ""
     return "used %.1f cores, peak %.1f, memory peak %.1f GiB" % (
         u["cores_sum"] / u["samples"], u["cores_peak"], rss_peak(job) / 2 ** 30)
+
+
+def past_took(project, name, default=300):
+    """rq light's default estimate: the median running time of the project's earlier runs of the same kind of job
+    (names without their commit ids) that ended done, or default (5 min) without any."""
+    family = name_family(name)
+    runs = [took(j) for j in all_jobs() if j.get("project") == project and j.get("status") == "done"
+            and name_family(j.get("name")) == family]
+    runs = [r for r in runs if r]
+    return max(10, int(statistics.median(runs))) if runs else default
 
 
 def past_use(project, name, runs=3):
@@ -2926,8 +3018,9 @@ def dispatch_main(state, jobs, gate=None):
             return
     beside = main_running(jobs)  # (jobs on the beside turn, with nobody on the main turn)
     why = beside_blocker(beside, job) if beside else None
-    if why:  # it keeps its place, and nothing behind it starts beside (see dispatch_beside)
+    if why:  # it keeps its place; only a job behind it that ends before it could start passes it (backfill)
         state["note"] = why
+        backfill(state, jobs, gate, queued, beside)
         return
     short = mem_waits(gate, job)
     if short:  # it keeps its place; nothing behind it passes it for this, and the light jobs and stills that start
@@ -3775,6 +3868,10 @@ def cmd_run(args):
     """rq run / rq light / rq still: submit the job to its own rq supervisor (detached, so the session's task can't kill it),
     then watch it until it ends (unless --detach)."""
     setup()
+    if args.cmd == "light":  # (no light queue since 2027-01-01: a job like any other, its estimate from its runs)
+        args.cmd = "run"
+        if not args.estimate:
+            args.estimate = "%ds" % past_took(args.project or project_of(os.getcwd()) or "unknown", args.name)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("rq %s: no command. For example: %s (or --no-output in place of --output PATH, for a job that writes "
@@ -5465,9 +5562,10 @@ class Page(BaseHTTPRequestHandler):
 def main():
     p = argparse.ArgumentParser(prog="rq", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
-    for name, text in (("run", "queue a heavy job; its own rq supervisor runs it on its turn; watch its output"),
-                       ("light", "queue a light job: one at a time (two while the main queue runs nothing), at low "
-                                 "priority, next to the main queue"),
+    for name, text in (("run", "queue a job; its own rq supervisor runs it on its turn; watch its output"),
+                       ("light", "the same as rq run (since 2027-01-01 there is no light queue: a short job that "
+                                 "declared its cores and memory starts ahead of longer ones that can't start yet); "
+                                 "--estimate defaults to the median of the project's earlier runs of the job, or 5m"),
                        ("still", "queue a still (one picture, or one look page knob combination; no time limit): the stills queue, one at a time (more while "
                                  "the main or the light queue is empty), at low priority, next to them")):
         r = sub.add_parser(name, help=text, description=text)
@@ -5496,9 +5594,10 @@ def main():
         again.add_argument("--replace", action="store_true",
                            help="first cancel this project's jobs with this name that are still queued or running; "
                                 "a queued one's place in the queue goes to this job")
-        if name == "run":
+        if name in ("run", "light"):
             r.add_argument("--why", help="one line: what the job does and why it takes this long; needed with an "
                                          "--estimate over 1h (film reviews the reasons)")
+        if name == "run":
             r.add_argument("--full-render", action="store_true",
                            help="a full render (a whole film or cut): exclusive, needs no --why, and is never "
                                 "cancelled for running over time (its overruns are logged)")
@@ -5506,9 +5605,11 @@ def main():
                            help="run alone on the machine, for measurements (timing, GPU load) and full renders: it "
                                 "starts once no light job or still runs, and none starts beside it until it ends "
                                 "(needs --estimate)")
+        if name in ("run", "light"):
             r.add_argument("--cores", metavar="N", type=int,
-                           help="the most CPU cores the job keeps busy (needs --mem; rq run needs both, or --exclusive). "
-                                "Jobs that declared both run side by side while their cores fit")
+                           help="the most CPU cores the job keeps busy (needs --mem; rq run needs both, or "
+                                "--exclusive). Jobs that declared both run side by side while their cores fit, and a "
+                                "short one starts ahead of a longer one that can't start yet if it ends first")
             r.add_argument("--gpu", action="store_true",
                            help="with --cores: the job loads the GPU, so no other --gpu job runs beside it")
         r.add_argument("command", nargs=argparse.REMAINDER)

@@ -1,8 +1,9 @@
 # render-queue
 
 `rq` lets several [Claude Code](https://claude.com/claude-code) sessions share one Mac for rendering, each working on
-its own project. Heavy jobs run strictly one at a time, first come first served. Short light jobs and stills run
-next to them at low priority, each in its own queue. A
+its own project. Jobs declare the cores and memory they use and run side by side while those fit, in queue order,
+and a short job starts ahead of a longer one that can't start yet if it ends first (backfill). Stills run next to
+them at low priority, in their own queue. A
 local status page shows the queue with expected start and end times, the CPU cores each project uses and the GPU
 load.
 
@@ -179,7 +180,7 @@ prompt, it tells the session which of its jobs no task watches and which results
   rq run --name shot --estimate 1h --cores 8 --mem 16G --gpu -o 'renders/shot/####.png' -- blender -b shot.blend -t 8 -o '//renders/shot/####' -a
   rq run --name grade --estimate 20m --cores 4 --mem 8G --output renders/graded/ -- python3 grade.py
   rq run --name dpx --estimate 30m --cores 2 --mem 4G --output renders/dpx/ -- ./export-dpx.sh
-  rq light --name tests --no-output -- python3 -m pytest
+  rq run --name tests --estimate 2m --cores 2 --mem 4G --no-output -- python3 -m pytest
   ```
 
   rq doesn't check the outputs when a job ends; the status page looks at them when you open the job.
@@ -233,7 +234,8 @@ prompt, it tells the session which of its jobs no task watches and which results
   - `rq run` needs `--cores N --mem SIZE`, or `--exclusive` (or `--full-render`) for a job that must run alone (the
     user's go, 2027-01-01: undeclared jobs held the whole machine while it sat 60 to 75% idle). The refusal lists
     the project's last runs of the same kind of job with their measured cores and memory peaks, to size them from.
-    Jobs queued before keep their place as they are, and `rq light` and `rq still` don't need either.
+    Jobs queued before keep their place as they are, and `rq still` needs neither. `rq light`, since the same day
+    the same as `rq run`, needs both (it has no `--exclusive`).
   - A job that declared nothing (queued before 2027-01-01, or an older rq) holds the whole machine, as before: nothing starts beside it, and it waits for the
     jobs side by side to end. Strictly in queue order: nothing behind it passes it. Exclusive jobs and full renders
     never share.
@@ -278,10 +280,20 @@ prompt, it tells the session which of its jobs no task watches and which results
   session watches, and the results of the last 24 hours that didn't reach it. A terminal or another session
   following a job doesn't count for the session that queued it. With `--hook` it reads a Claude Code hook's JSON
   on stdin; it prints nothing when there is nothing to report and always exits 0.
-- **Light work** (`rq light`) has its own queue: one light job at a time, first come first served, next to the heavy
-  job (the two queues don't wait for each other). While no heavy job has the main turn, two light jobs run at once;
-  a second one that started then runs on when a heavy job starts. It runs at low priority (`nice -n 10`), streams its output the same
-  way and shows on the status page under "Rendering now". It never holds up the main queue.
+- **No light queue** (the user's rule, 2027-01-01): with every job declaring its cores and memory, short work goes
+  through the main queue like everything else, and `rq light` is `rq run` under another name (the same options but
+  `--exclusive` and `--full-render`; `--estimate` defaults to the median running time of the project's earlier runs
+  of the same kind of job, names without their commit ids, or 5m). Light jobs queued before keep the old light
+  queue, its 5 minute cap and `rq keep`, described below, until they have run.
+- **Backfill:** the main queue keeps its order, but a short job doesn't wait behind a longer one that can't start
+  yet. While the job first in line can't start (its cores or the GPU don't fit beside what runs, or it is exclusive
+  or takes the whole machine), the first job behind it that declared `--cores` and `--mem`, fits beside what runs
+  now (as on the beside turn) and ends by its `--estimate` before the first one could start, starts now on a beside
+  turn. When the first one could start is worked out from the running jobs' estimates: as they end, in order, until
+  its cores fit. The first job's memory stays set aside for it. Nothing passes it while a running job has no
+  estimate or is past it (then nobody knows when it ends), or while it waits for memory or for a turn. One job a
+  tick; `rq status` says "granted ID ahead of FIRST" on the dispatcher line. So an honest estimate gets a short job
+  going sooner, and a backfilled job that runs past its estimate delays the first one by that much.
 - **Stills** (`rq still`) have a third queue of their own, the same way. A still job renders one picture, or for a
   look page what one new knob combination needs: the frame, its 2 charts and a Blender render if necessary (the
   user's rule, 2026-11-17); several pictures are several jobs, and a job rendering more goes through `rq run`: one still at a time, next to the heavy job
@@ -330,8 +342,8 @@ prompt, it tells the session which of its jobs no task watches and which results
 rq run --name NAME (--output PATH... | --no-output) --estimate 90m [--why "..."] [--project P] [--detach]
        [--again | --replace] [--exclusive | --full-render] -- COMMAND...
                              (--estimate is required; over 1h it needs --why, except a full render)
-rq light --name NAME (--output PATH... | --no-output) [--project P] [--detach] [--again | --replace] -- COMMAND...
-                             (light work: the light queue, one at a time (two while no heavy job runs), at nice 10)
+rq light --name NAME (--output PATH... | --no-output) --cores N --mem SIZE [--estimate 2m] ... -- COMMAND...
+                             (the same as rq run, since 2027-01-01; --estimate defaults to earlier runs' median, or 5m)
 rq still --name NAME --output PATH... [--project P] [--detach] [--again | --replace] -- COMMAND...
                              (stills: the stills queue, one at a time (more while the other queues are
                              empty), at nice 10, pictures only)
