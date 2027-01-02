@@ -168,3 +168,10 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   - The question must stand on its own, because he sees only the dialog.
   - Give 2 to 4 options, the recommended one first and marked (Recommended), each with what it means.
   - Keep working while you wait for the answer.
+- A job reads only its own snapshot and its declared inputs (2027-01-02; film's PROTOCOL.md carries it too, film
+  53734ef). On 01-01 and 01-02, 15 of 226 failed jobs failed on a missing file.
+  - Anything from another round is cloned into the job's snapshot at submit (APFS clones cost no space), or named
+    as an input that round keeps until the job ends. A round released for disk space takes its files with it.
+  - New modules are committed into the snapshot's commit before submitting, and new files go on any reads or
+    sandbox list in the same change.
+  - A step that reads an earlier step's output checks that step's result first, and refuses in words if it failed.
