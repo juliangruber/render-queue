@@ -160,3 +160,11 @@ the CLAUDE.md that imports this file names both. When the queue session says the
   processes (`rq _supervise ID` and the job under it) belong to rq even after your session restarts. Never kill
   them; use `rq cancel ID`.
 - If rq says the dispatcher isn't running, tell the user; don't start it yourself, the queue session does.
+- Questions for the user go to the session named "questions" (~/dev/juliangruber/questions; the user's rule,
+  2027-01-02). Never open the question dialog (AskUserQuestion) yourself: it stops your whole session until he
+  answers, and messages that arrive meanwhile sit unread. Send the question with SendMessage instead. The questions
+  session asks him one at a time in the dialog and sends his answer back to you.
+  - The first line reads: QUESTION from SESSION about ITEM.
+  - The question must stand on its own, because he sees only the dialog.
+  - Give 2 to 4 options, the recommended one first and marked (Recommended), each with what it means.
+  - Keep working while you wait for the answer.
