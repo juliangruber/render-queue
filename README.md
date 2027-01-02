@@ -201,6 +201,11 @@ prompt, it tells the session which of its jobs no task watches and which results
 - `--estimate` (e.g. `45m`, `2h30m`) feeds the status page's times and the job's deadline; `rq run` needs it (since
   2026-12-28), `rq estimate ID 90m` corrects it later. For light jobs and stills without it, the median of earlier
   successful runs with the same project and name is used.
+- **The queue's times** (`start ~`, `done ~` in `rq status` and on the page): each queued job, in queue order, starts
+  once the running jobs and those ahead of it leave room by their declared cores, the GPU and the job limit, as
+  they end by their estimates (or their progress). A job that declared no cores, or is exclusive, starts once all
+  before it ended (2027-01-02: the times before added the estimates up in a line, so a suite waiting for 12 cores
+  showed 14:21 when it could start at 14:50). Backfill isn't forecast: a job may start sooner than shown.
 - **Progress** (the user's wish, 2026-12-29): a job reports how far it is by writing `37/120 part q7` (or `31% part
   q7`, or `0.31`) into the file `$RQ_PROGRESS`, which rq sets for every job, or with `rq progress 37/120 "part q7"`
   from a shell script (it reads `$RQ_JOB_ID`; `--id ID` from outside). The page draws the job's bar from it (the
@@ -289,7 +294,9 @@ prompt, it tells the session which of its jobs no task watches and which results
   yet. While the job first in line can't start (its cores or the GPU don't fit beside what runs, or it is exclusive
   or takes the whole machine), the first job behind it that declared `--cores` and `--mem`, fits beside what runs
   now (as on the beside turn) and ends by its `--estimate` before the first one could start, starts now on a beside
-  turn. When the first one could start is worked out from the running jobs' estimates: as they end, in order, until
+  turn, or on the main turn when the main turn is free and no beside turn is (2027-01-02: three clips held the three
+  beside turns while an 8 minute check that fit waited 5 minutes behind a suite, 14 of 18 cores idle); it ends before
+  the first could start, so the first finds the main turn free again. When the first one could start is worked out from the running jobs' estimates: as they end, in order, until
   its cores fit. The first job's memory stays set aside for it. Nothing passes it while a running job has no
   estimate or is past it (then nobody knows when it ends), or while it waits for memory or for a turn. One job a
   tick; `rq status` says "granted ID ahead of FIRST" on the dispatcher line. So an honest estimate gets a short job

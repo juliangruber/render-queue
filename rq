@@ -1182,19 +1182,41 @@ def snapshot():
         pe = progress_eta(job, now)
         if pe:
             job["eta_estimate"], job["eta"], job["eta_from"] = job.get("eta"), pe, "progress"
+    # the queue in its order, each job starting once what runs then leaves it room by the declared cores
+    # (fits_later), no earlier than the job ahead of it: two runs, one where a job without an estimate (or past it)
+    # holds its room for ever (the times), one where it ends now (the least times, for "at the least")
+    holding = ([current] if current else []) + [j for j in besides if j is not current]
     for job in queued:
-        exp = expected_duration(job, history)
-        job["expected"] = exp
+        job["expected"] = expected_duration(job, history)
         job["held"] = hold_of(job["id"]) if on_hold(job) else None
+    line = [j for j in queued if j["held"] is None]
+    for job in queued:
         if job["held"] is not None:  # the jobs behind it go first: no times for it
             job["eta_start"] = job["eta"] = None
-            continue
-        job["eta_start"] = t
-        job["eta_start_known"] = known  # behind a job without an estimate: at the least this
-        t = t + exp if (t and exp) else None
-        job["eta"] = t
-        known = known + (exp or 0) if known else None
-        job["eta_known"] = known if exp else None
+    for sure in (True, False):
+        items = [(j, max(j["eta"], now) if j.get("eta") else (None if sure else now)) for j in holding]
+        after = now
+        for job in line:
+            start = None
+            for at in sorted({after} | {e for _, e in items if e is not None and e > after}):
+                left = [j for j, e in items if e is None or e > at]
+                cap = JOBS_MAX_DECLARED if all(j.get("cores") and j.get("mem") for j in left + [job]) else JOBS_MAX
+                if len(left) < cap and fits_later(left, job):
+                    start = at
+                    break
+            exp = job["expected"]
+            end = start + exp if start is not None and exp else (None if sure else start)
+            if sure:
+                job["eta_start"], job["eta"] = start, end
+            else:
+                job["eta_start_known"], job["eta_known"] = start, end if exp else None
+            if start is None:  # (room only once a job with no known end ends): the rest have no times either
+                if sure:
+                    for rest in line[line.index(job) + 1:]:
+                        rest["eta_start"] = rest["eta"] = None
+                break
+            after = start
+            items.append((job, end))
     yielded = yielded_jobs({j["id"]: j for j in jobs})  # rq pause --yield: stopped, the main turn given away
     for job in yielded:
         job["takeback"] = has_flag(job["id"], "takeback")
@@ -2692,7 +2714,11 @@ def backfill(state, jobs, gate, queued, running):
     if shadow is None or shadow <= now:
         return
     free = [p for p in GRANTS_BESIDE if not granted(p)]
-    if not free or jobs_running(jobs) >= JOBS_MAX_DECLARED:
+    # the main turn, when the first job can't take it yet, is a backfill turn too, but only once no beside turn is
+    # free (the user's go, 2027-01-02: three clips held the three beside turns while an 8 minute check that fit and
+    # ended long before the suite first in line could start waited, 14 of 18 cores idle)
+    main_free = not granted(GRANT)
+    if (not free and not main_free) or jobs_running(jobs) >= JOBS_MAX_DECLARED:
         return
     left = dict(gate) if gate else None
     mem_took(left, head)
@@ -2706,20 +2732,23 @@ def backfill(state, jobs, gate, queued, running):
             continue
         # never the last turn under JOBS_MAX: the first job needs it when its time comes (on 01-01 a job that
         # passed it on the first beside turn kept it waiting 7 minutes with "3 jobs at a time")
-        path = free[0] if free[0] == GRANTS_BESIDE[0] and jobs_capped(jobs) + 1 < JOBS_MAX else next(
+        path = free[0] if free and free[0] == GRANTS_BESIDE[0] and jobs_capped(jobs) + 1 < JOBS_MAX else next(
             (p for p in free if p != GRANTS_BESIDE[0] and (job.get("any_slot") or 0) >= 4), None)
+        if not path and main_free and jobs_capped(jobs) + 1 < JOBS_MAX:
+            path = GRANT  # (it ends before the first could start, so the first finds the main turn free again)
         if not path:
             continue
         new = update_job(job["id"], only_if=lambda j: j["status"] == "queued" and not has_flag(j["id"], "cancel"),
-                         status="granted", granted=now, beside=True, backfilled=head["id"])
+                         status="granted", granted=now, beside=path != GRANT, backfilled=head["id"])
         if not new:
             return
         give_turn(path, job["id"])
         jobs[job["id"]] = new
         mem_took(gate, job)
         write_json(ORDER, [i for i in (read_json(ORDER, []) or []) if i != job["id"]])
-        state["beside"] = "granted %s ahead of %s: it ends by %s, before %s could start (%s)" % (
-            job["id"], head["id"], fmt_time(now + job["estimate"]), head["id"], fmt_time(shadow))
+        state["beside"] = "granted %s ahead of %s%s: it ends by %s, before %s could start (%s)" % (
+            job["id"], head["id"], " on the main turn" if path == GRANT else "", fmt_time(now + job["estimate"]),
+            head["id"], fmt_time(shadow))
         return
 
 
